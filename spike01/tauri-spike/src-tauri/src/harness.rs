@@ -20,9 +20,13 @@ pub fn log_new_window(uri: String) {
 fn emit(v: serde_json::Value) {
     let line = v.to_string();
     eprintln!("SPIKEJSON {line}");
-    let path = std::env::var("LOBBY_SPIKE_OUT")
-        .unwrap_or_else(|_| "spike01-harness.jsonl".to_string());
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+    let path =
+        std::env::var("LOBBY_SPIKE_OUT").unwrap_or_else(|_| "spike01-harness.jsonl".to_string());
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
         let _ = writeln!(f, "{line}");
     }
 }
@@ -50,25 +54,23 @@ pub fn start_servers(proxy_ports: &[u16], tokens: &[String]) {
     // Local page/report server (loopback bypasses proxy in Chromium).
     let listener = TcpListener::bind(("127.0.0.1", SERVER_PORT)).expect("bind server");
     std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            if let Ok(mut s) = stream {
-                std::thread::spawn(move || {
-                    let mut buf = [0u8; 65536];
-                    let n = s.read(&mut buf).unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
-                    let body = if req.starts_with("POST /report") {
-                        if let Some(i) = req.find("\r\n\r\n") {
-                            REPORTS.lock().unwrap().push(req[i + 4..].to_string());
-                        }
-                        "{}".to_string()
-                    } else if req.contains("/leak") {
-                        LEAK.to_string()
-                    } else {
-                        HEAVY.to_string()
-                    };
-                    let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
-                });
-            }
+        for mut s in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 65536];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let body = if req.starts_with("POST /report") {
+                    if let Some(i) = req.find("\r\n\r\n") {
+                        REPORTS.lock().unwrap().push(req[i + 4..].to_string());
+                    }
+                    "{}".to_string()
+                } else if req.contains("/leak") {
+                    LEAK.to_string()
+                } else {
+                    HEAVY.to_string()
+                };
+                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+            });
         }
     });
     // Per-account CONNECT proxies recording requests, token-guarded (407).
@@ -76,30 +78,39 @@ pub fn start_servers(proxy_ports: &[u16], tokens: &[String]) {
         let listener = TcpListener::bind(("127.0.0.1", *port)).expect("bind proxy");
         let expected = format!("Basic {}", b64(format!("lobby:{token}").as_bytes()));
         std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                if let Ok(mut s) = stream {
-                    let expected = expected.clone();
-                    std::thread::spawn(move || {
-                        let mut buf = [0u8; 16384];
-                        let n = s.read(&mut buf).unwrap_or(0);
-                        let req = String::from_utf8_lossy(&buf[..n]).to_string();
-                        let first = req.lines().next().unwrap_or("").to_string();
-                        if !req.contains(&expected) {
-                            PROXY_LOG.lock().unwrap().push(format!("acct{idx} 407 {first}"));
-                            let _ = write!(s, "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"lobby\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-                            return;
-                        }
-                        PROXY_LOG.lock().unwrap().push(format!("acct{idx} OK {first}"));
-                        if first.starts_with("CONNECT") {
-                            // Record hostname (DNS-at-proxy evidence), then close:
-                            // TLS to a canary cannot complete, by design.
-                            let _ = write!(s, "HTTP/1.1 200 Connection Established\r\n\r\n");
-                        } else {
-                            let body = "canary-ok";
-                            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
-                        }
-                    });
-                }
+            for mut s in listener.incoming().flatten() {
+                let expected = expected.clone();
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 16384];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let first = req.lines().next().unwrap_or("").to_string();
+                    if !req.contains(&expected) {
+                        PROXY_LOG
+                            .lock()
+                            .unwrap()
+                            .push(format!("acct{idx} 407 {first}"));
+                        let _ = write!(s, "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"lobby\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        return;
+                    }
+                    PROXY_LOG
+                        .lock()
+                        .unwrap()
+                        .push(format!("acct{idx} OK {first}"));
+                    if first.starts_with("CONNECT") {
+                        // Record hostname (DNS-at-proxy evidence), then close:
+                        // TLS to a canary cannot complete, by design.
+                        let _ = write!(s, "HTTP/1.1 200 Connection Established\r\n\r\n");
+                    } else {
+                        let body = "canary-ok";
+                        let _ = write!(
+                            s,
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                    }
+                });
             }
         });
     }
@@ -112,8 +123,16 @@ fn b64(data: &[u8]) -> String {
         let b = [c[0], *c.get(1).unwrap_or(&0), *c.get(2).unwrap_or(&0)];
         out.push(T[(b[0] >> 2) as usize] as char);
         out.push(T[(((b[0] & 3) << 4) | (b[1] >> 4)) as usize] as char);
-        out.push(if c.len() > 1 { T[(((b[1] & 15) << 2) | (b[2] >> 6)) as usize] as char } else { '=' });
-        out.push(if c.len() > 2 { T[(b[2] & 63) as usize] as char } else { '=' });
+        out.push(if c.len() > 1 {
+            T[(((b[1] & 15) << 2) | (b[2] >> 6)) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if c.len() > 2 {
+            T[(b[2] & 63) as usize] as char
+        } else {
+            '='
+        });
     }
     out
 }
@@ -122,7 +141,7 @@ fn b64(data: &[u8]) -> String {
 #[cfg(windows)]
 mod win {
     use std::collections::HashMap;
-        use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
         TH32CS_SNAPPROCESS,
@@ -132,7 +151,6 @@ mod win {
 
     pub struct Proc {
         pub ppid: u32,
-        pub exe: String,
     }
 
     pub fn snapshot() -> HashMap<u32, Proc> {
@@ -148,10 +166,12 @@ mod win {
             };
             if Process32FirstW(snap, &mut e).is_ok() {
                 loop {
-                    let exe = String::from_utf16_lossy(
-                        &e.szExeFile[..e.szExeFile.iter().position(|&c| c == 0).unwrap_or(260)],
+                    map.insert(
+                        e.th32ProcessID,
+                        Proc {
+                            ppid: e.th32ParentProcessID,
+                        },
                     );
-                    map.insert(e.th32ProcessID, Proc { ppid: e.th32ParentProcessID, exe });
                     if Process32NextW(snap, &mut e).is_err() {
                         break;
                     }
@@ -176,7 +196,11 @@ mod win {
             )
             .is_ok();
             let _ = CloseHandle(h);
-            if ok { c.PrivateUsage as u64 } else { 0 }
+            if ok {
+                c.PrivateUsage as u64
+            } else {
+                0
+            }
         }
     }
 
@@ -198,7 +222,11 @@ mod win {
             }
         }
         let root_bytes = private_usage(root);
-        let desc: u64 = seen.iter().filter(|&&p| p != root).map(|&p| private_usage(p)).sum();
+        let desc: u64 = seen
+            .iter()
+            .filter(|&&p| p != root)
+            .map(|&p| private_usage(p))
+            .sum();
         (root_bytes, desc, seen.len())
     }
 
@@ -227,14 +255,19 @@ mod win {
                 return out;
             }
             let table = &*(buf.as_ptr() as *const MIB_UDPTABLE_OWNER_PID);
-            let rows = std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
+            let rows =
+                std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
             for r in rows {
                 if pids.contains(&r.dwOwningPid) {
                     let a = r.dwLocalAddr.to_ne_bytes();
                     if a != [127, 0, 0, 1] && a != [0, 0, 0, 0] {
                         out.push(format!(
                             "pid {} udp {}.{}.{}.{}:{}",
-                            r.dwOwningPid, a[0], a[1], a[2], a[3],
+                            r.dwOwningPid,
+                            a[0],
+                            a[1],
+                            a[2],
+                            a[3],
                             u16::from_be(r.dwLocalPort as u16)
                         ));
                     }
@@ -270,11 +303,15 @@ fn browser_pid(app: &tauri::AppHandle, id: &str) -> Option<u32> {
             let _ = tx.send(0u32);
         }
     });
-    rx.recv_timeout(Duration::from_secs(10)).ok().filter(|&p| p != 0)
+    rx.recv_timeout(Duration::from_secs(10))
+        .ok()
+        .filter(|&p| p != 0)
 }
 
 fn runtime_version(app: &tauri::AppHandle, id: &str) -> String {
-    let Some(wv) = app.get_webview(id) else { return "unknown".into() };
+    let Some(wv) = app.get_webview(id) else {
+        return "unknown".into();
+    };
     let (tx, rx) = std::sync::mpsc::channel();
     let _ = wv.with_webview(move |platform| {
         #[cfg(windows)]
@@ -294,7 +331,8 @@ fn runtime_version(app: &tauri::AppHandle, id: &str) -> String {
             let _ = tx.send("n/a".to_string());
         }
     });
-    rx.recv_timeout(Duration::from_secs(10)).unwrap_or_else(|_| "timeout".into())
+    rx.recv_timeout(Duration::from_secs(10))
+        .unwrap_or_else(|_| "timeout".into())
 }
 
 fn measure(app: &tauri::AppHandle, phase: &str, ids: &[String], settle_s: u64) {
@@ -368,13 +406,12 @@ fn com_action(app: &tauri::AppHandle, id: &str, action: &'static str) {
                         "suspend" => {
                             let _ = controller.SetIsVisible(false);
                             if let Ok(v) = core.cast::<ICoreWebView2_3>() {
-                                let handler =
-                                    webview2_com::TrySuspendCompletedHandler::create(Box::new(
-                                        |_sender, ok| {
-                                            eprintln!("spike01: TrySuspend completed ok={ok:?}");
-                                            Ok(())
-                                        },
-                                    ));
+                                let handler = webview2_com::TrySuspendCompletedHandler::create(
+                                    Box::new(|_sender, ok| {
+                                        eprintln!("spike01: TrySuspend completed ok={ok:?}");
+                                        Ok(())
+                                    }),
+                                );
                                 let r = v.TrySuspend(&handler);
                                 eprintln!("spike01: TrySuspend -> {r:?}");
                             }
@@ -394,11 +431,17 @@ pub async fn run(app: tauri::AppHandle, ids: Vec<String>) -> i32 {
         "page":"local heavy page: 24MiB JS heap + 6000 DOM rows + canvas, served on 127.0.0.1"}));
     measure(&app, "baseline_chrome_only", &[], 5);
     crate::spawn_accounts_now(&app).await;
-    emit(serde_json::json!({"kind":"runtime","webview2_version":runtime_version(&app,"account-0")}));
+    emit(
+        serde_json::json!({"kind":"runtime","webview2_version":runtime_version(&app,"account-0")}),
+    );
     // Navigate all accounts to the heavy page.
     for id in &ids {
         if let Some(wv) = app.get_webview(id) {
-            let _ = wv.navigate(format!("http://127.0.0.1:{SERVER_PORT}/heavy").parse().unwrap());
+            let _ = wv.navigate(
+                format!("http://127.0.0.1:{SERVER_PORT}/heavy")
+                    .parse()
+                    .unwrap(),
+            );
         }
     }
     measure(&app, "all14_normal_pass1", &ids, 20);
@@ -406,9 +449,18 @@ pub async fn run(app: tauri::AppHandle, ids: Vec<String>) -> i32 {
     // Tiered: 0 Active, 1-2 Warm(Low), 3-13 Suspended.
     for (i, id) in ids.iter().enumerate() {
         match i {
-            0 => { com_action(&app, id, "normal"); let _ = crate::show(&app, id, true); }
-            1 | 2 => { com_action(&app, id, "low"); let _ = crate::show(&app, id, false); }
-            _ => { let _ = crate::show(&app, id, false); com_action(&app, id, "suspend"); }
+            0 => {
+                com_action(&app, id, "normal");
+                let _ = crate::show(&app, id, true);
+            }
+            1 | 2 => {
+                com_action(&app, id, "low");
+                let _ = crate::show(&app, id, false);
+            }
+            _ => {
+                let _ = crate::show(&app, id, false);
+                com_action(&app, id, "suspend");
+            }
         }
     }
     measure(&app, "tiered_1active_2warm_11suspended_pass1", &ids, 20);
@@ -417,7 +469,11 @@ pub async fn run(app: tauri::AppHandle, ids: Vec<String>) -> i32 {
     // ---- Leak gate on account-0 ----
     let mut failures: Vec<String> = Vec::new();
     if let Some(wv) = app.get_webview("account-0") {
-        let _ = wv.navigate(format!("http://127.0.0.1:{SERVER_PORT}/leak").parse().unwrap());
+        let _ = wv.navigate(
+            format!("http://127.0.0.1:{SERVER_PORT}/leak")
+                .parse()
+                .unwrap(),
+        );
     }
     let mut report = String::new();
     for _ in 0..40 {
@@ -433,7 +489,11 @@ pub async fn run(app: tauri::AppHandle, ids: Vec<String>) -> i32 {
     let parsed: serde_json::Value = serde_json::from_str(&report).unwrap_or(serde_json::json!({}));
     let cands: Vec<String> = parsed["candidates"]
         .as_array()
-        .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
         .unwrap_or_default();
     // Any host/srflx candidate with a non-loopback, non-mDNS address is a leak.
     for c in &cands {
@@ -463,11 +523,15 @@ pub async fn run(app: tauri::AppHandle, ids: Vec<String>) -> i32 {
         }
     }
     let proxy = PROXY_LOG.lock().unwrap().clone();
-    let dns_ok = proxy.iter().any(|l| l.contains("dns-canary.lobby-spike.invalid"));
+    let dns_ok = proxy
+        .iter()
+        .any(|l| l.contains("dns-canary.lobby-spike.invalid"));
     if !dns_ok {
         failures.push("DNS canary hostname never reached CONNECT proxy".into());
     }
-    let quic_connect = proxy.iter().any(|l| l.contains("CONNECT quic-canary.lobby-spike.invalid"));
+    let quic_connect = proxy
+        .iter()
+        .any(|l| l.contains("CONNECT quic-canary.lobby-spike.invalid"));
     if !quic_connect {
         failures.push("HTTPS canary did not arrive as TCP CONNECT (QUIC bypass suspected)".into());
     }
@@ -492,5 +556,9 @@ pub async fn run(app: tauri::AppHandle, ids: Vec<String>) -> i32 {
     }
     measure(&app, "discarded_11_closed_1active_2warm", &ids[..3], 15);
     emit(serde_json::json!({"kind":"done","leak_failures":failures.len()}));
-    if failures.is_empty() { 0 } else { 1 }
+    if failures.is_empty() {
+        0
+    } else {
+        1
+    }
 }
