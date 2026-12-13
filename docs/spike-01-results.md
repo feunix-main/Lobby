@@ -196,3 +196,46 @@ window.open fired NewWindowRequested and was handled in-account
 never presented the token (41x 407, no authenticated retry) while
 page fetch auth worked; product must verify proxy auth on real
 site navigation and background requests before relying on it.
+
+## Proxy-auth navigation (2026-12-13, windows-latest) — PASS
+
+Run 49105995264 (commit 3ec9aaa) SUCCESS, all gates green
+(netd race, clippy -D warnings, release build, RAM + leak +
+proxy-auth harness). Two earlier runs failed clippy only
+(unused mut; chunks_exact lint), one harness run exposed report
+routing bugs (Private Network Access blocked page->loopback report;
+WebSocket tunnels via CONNECT, not absolute-form) — fixed in
+harness, not product findings.
+
+Method: local HTTP origin on 127.0.0.1 behind fake
+*.lobby-spike.invalid hostnames; per-account token proxy forwards
+absolute-form requests and tunnels CONNECT. No TLS origin; HTTPS
+evidence is the authenticated CONNECT itself. WebView2 runtime
+158.0.4370.61.
+
+Token presented (proxy log OK) for every class: top-level
+navigation, 302 redirect chain to a second hostname, subresource
+script + img, fetch, XHR, POST with body echoed intact
+(post-echo:post-body-42), WebSocket (CONNECT tunnel to origin
+port, upgrade + echo msg:ws-echo:ping-auth), HTTPS CONNECT
+canary. Negatives: wrong token rejected 407; origin 401 Basic
+challenge returned status 401 to the page and the proxy token
+never appeared in any origin Authorization header
+(proxy_token_leaked=false on all origin requests) — strict URI
+validation in BasicAuthenticationRequested holds.
+
+Background services: 43 proxy 407s, 0 authenticated, from
+WebView2 background CONNECTs (config.edge.skype.com,
+edge.microsoft.com, nav-edge.smartscreen.microsoft.com) — they
+never present the token. Product implication: background service
+traffic cannot traverse the token proxy; it must be blocked or
+allowed to fail closed, never bypassed direct. Page/navigation
+traffic is unaffected.
+
+RAM this run (repeat): 14 Normal 1921.7/1926.9 MiB; 1 Active +
+2 Warm + 11 Suspended 1774.5/1774.0; 11 Discarded 334.9.
+Consistent with the Discard-as-default-idle amendment recorded
+in ADR-0001 (385 vs 1767 MiB in run 49099696004).
+
+Still pending: Feunix LTSC 19044 laptop installer test + real
+RAM number, airspace/geometry QA 100%/125%.
