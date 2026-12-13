@@ -108,3 +108,46 @@ step so the gate is visible, not silently absent.
 - No ADR-0001 amendment is forced by the evidence so far. Inner MTU
   1200 and the stdio/port-pinning/standby invariants held under test.
 - Go/no-go for product code: not yet — waits on Windows measurements.
+
+## Windows CI update (2026-12-13, windows-latest)
+
+Pushed to `feunix-main/Lobby` main with Feunix approval. Actions pinned
+by full SHA (checkout, rust-toolchain stable, setup-go, upload-artifact).
+Git HTTPS auth with the Vault surrogate was rejected, so commits were
+created through the GitHub Git Data API with the surrogate helper.
+
+- Run 49086287974 (c6479c7): FAIL at netd race tests on Windows —
+  daemon binary built without `.exe` suffix
+  (`executable file not found in %PATH%`). Standby + WireGuard/MTU
+  tests passed. Fixed in spike_test.go (runtime.GOOS suffix).
+- Run 49086744970 (b77d902): netd race PASS on Windows; clippy FAIL —
+  `icons/icon.ico` missing for tauri-build Windows resource. Fixed
+  with a minimal generated icon.
+- Run 49087192581 (bc29651): clippy FAIL —
+  `BasicAuthenticationRequestedEventHandler` not in scope and no
+  `add_BasicAuthenticationRequested` on `ICoreWebView2` (it lives on
+  `ICoreWebView2_10`; handler type is at the webview2-com crate root).
+  Fixed both.
+- Run 49087612220 (9a5659b): netd race PASS, clippy PASS, NSIS build
+  PASS; runtime smoke FAIL — `spawn_accounts` was never invoked and
+  the release build used the windows subsystem, so no cast evidence
+  reached stderr. Fixed: setup hook spawns accounts, spike build
+  keeps the console subsystem.
+- Run 49089425432 (ae140b7): **SUCCESS, all steps green**
+  https://github.com/feunix-main/Lobby/actions/runs/49089425432
+  - netd invariants (race) on Windows: 4/4 PASS.
+  - clippy --all-targets -D warnings: PASS.
+  - NSIS build (WebView2 downloadBootstrapper): PASS; artifact
+    `spike01-nsis` 1,845,489 bytes.
+  - Runtime COM cast smoke: PASS with evidence — log shows
+    `cast ICoreWebView2_3 ok` x15 and `cast ICoreWebView2_19 ok` x15
+    (main webview + 14 account child webviews),
+    `SetMemoryUsageTargetLevel(Low) -> Ok(())`,
+    `add_BasicAuthenticationRequested -> Ok(())`, and
+    `spawned 14 account webviews`.
+  - STUN/QUIC step remains the explicit non-blocking placeholder.
+
+Still NOT measured: 14-environment RAM (runner + Feunix laptop),
+airspace/geometry visual QA at 100%/125%, LTSC 19044 install without
+preinstalled WebView2 Runtime, STUN/QUIC/DNS leak gates,
+NewWindowRequested behavior. No ADR-0001 amendment forced so far.
