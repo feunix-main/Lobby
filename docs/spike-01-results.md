@@ -1,0 +1,110 @@
+# Spike 01 Results
+
+Date: 2026-12-13. ADR-0001 sanctioned by Feunix 2026-12-13 (amended,
+no further amendments). Code: `~/workspace/lobby-engine/spike01/`
+(not pushed to GitHub yet; workflow ready to push).
+Toolchains installed user-local in the VM: Go 1.25.5, Rust 1.100.1
+(minimal profile). VM RAM is tight (~390 MiB available at start);
+`GOCACHE`/`CARGO_TARGET_DIR` live under `~/workspace/toolchains/`
+because `/tmp` is a 512 MiB tmpfs that filled during race linking.
+
+## Section 4 — netd invariants (Ubuntu): PASS (4/4)
+
+`go vet ./... && go test -race -v -count=1 ./...` in `spike01/netd`
+(wireguard-go + gVisor netstack via `tun/netstack`, MIT/Apache-2.0):
+
+```
+=== RUN   TestDescriptorIsolation
+--- PASS: TestDescriptorIsolation (1.10s)
+=== RUN   TestPortPinningAndTheft
+--- PASS: TestPortPinningAndTheft (0.74s)
+=== RUN   TestStandbyZeroPackets
+    standby packets in 600ms idle window: 0
+--- PASS: TestStandbyZeroPackets (0.60s)
+=== RUN   TestWireGuardConnectAndMTU
+    HTTP through CONNECT proxy + WireGuard tunnel: ok
+    inner MTU 1200, max outer UDP datagram observed: 1232 bytes (outer path MTU 1280)
+--- PASS: TestWireGuardConnectAndMTU (0.04s)
+PASS ok lobby/spike01/netd 3.526s
+```
+
+- Descriptor isolation: daemon keeps real stdout as protocol writer and
+  repoints `os.Stdout` to stderr at startup; a stray `fmt.Println`
+  between two pings does not corrupt the NDJSON stream (test parses
+  every stdout line as JSON).
+- Port pinning: kill + restart rebinds the same loopback port with the
+  same 256-bit token; wrong token gets 407, not a tunnel; simulated
+  port theft returns a clean `bind:` error, never a silent port move.
+- Standby zero packets: standby config holds no device/socket; counting
+  UDP sink at the endpoint address observed 0 packets in 600 ms idle.
+- WireGuard + CONNECT: two in-process peers (10.0.0.1/10.0.0.2, inner
+  MTU 1200), HTTP served inside peer B's netstack, fetched through the
+  token-guarded CONNECT proxy dialing via peer A's netstack.
+- MTU: 4000-byte UDP payload echoed through the tunnel; largest outer
+  datagram observed 1232 bytes (1200 inner + 32 WireGuard overhead),
+  inside the 1280 outer MTU. Inner MTU 1200 default confirmed safe.
+
+Honest limitation: this VM's sandbox rejects UDP loopback `sendto`
+with EPERM (verified with a plain Python socket, not just Go), so the
+peer transport in the test is an in-memory `conn.Bind` pair with a
+size-recording relay instead of real UDP sockets. The WireGuard
+handshake, netstack TCP/UDP, CONNECT proxy, and outer-size accounting
+are all real; only the outer socket is substituted. Production
+Windows uses real UDP; the CI workflow also runs `go test -race` on
+windows-latest. A real-UDP loopback variant should be added when the
+test runs somewhere UDP is permitted.
+
+## Section 1 — Child webview + COM hooks: SCAFFOLDED, NOT YET MEASURED
+
+`spike01/tauri-spike/` contains the spike app: Tauri v2 `unstable`
+multi-webview, all create/destroy commands `async fn`, all Tauri/COM
+types confined to `src-tauri/src/webview_host.rs`, 14 child webviews
+with separate `data_directory` and per-account
+`--proxy-server=http://127.0.0.1:<port>` (ports from 23100, outside the
+Windows ephemeral range), runtime `cast()` to `ICoreWebView2_3` /
+`ICoreWebView2_19` logged to stderr behind `cfg(windows)`,
+`BasicAuthenticationRequested` answering the token only on exact
+loopback-endpoint URI match, airspace hide via `show()`/`hide()`,
+square account area inset after the 272px sidebar + 32px reserve
+strip, NSIS `downloadBootstrapper` for the WebView2 Runtime on LTSC.
+
+Verified on Linux: `rustfmt` parses/formats both Rust files;
+`tauri.conf.json` is valid JSON; dependency resolution pins
+tauri 2.13.1 + wry 0.58.2 + webview2-com 0.39.1 + windows 0.62.2
+(COM pins match what wry resolves — the ADR coupling rule).
+`cargo check` on the Linux host fails at `gdk-sys` (no GTK/WebKitGTK
+system libraries in the VM) before reaching our code, so host compile
+is NOT evidence either way. Runtime cast, airspace, geometry at
+100%/125%, and the LTSC install check remain unmeasured until the
+workflow runs on windows-latest / Feunix's laptop.
+
+`spike01/.github/workflows/spike01-windows.yml` is ready to push:
+windows-latest, netd race tests, clippy, NSIS build, runtime COM cast
+smoke asserting the cast log lines, artifact upload. Actions still
+need SHA pinning before first push (marked TODO in the file, ADR rule).
+
+## Section 2 — RAM benchmark: NOT MEASURED
+
+No numbers yet. Requires windows-latest smoke + the real machine
+(Lenovo 82XA, N100, 7.7 GB): runtime version + idle baseline, settle
+time, repeat runs, summed `PrivateUsage` per tier under the
+1 Active + max 2 Warm cap, browser/GPU overhead separated from
+renderer, telemetry poll cost. The 0.8–1.5 GB range stays a hypothesis.
+
+## Section 3 — Leak gates: PARTIAL (code only)
+
+Browser args `--disable-quic` + WebRTC flag are wired in
+`webview_host.rs`. Preferences pre-write, STUN/QUIC leak test, DNS
+canary, and `NewWindowRequested` behavior are not yet implemented or
+measured; the workflow carries an explicit non-blocking placeholder
+step so the gate is visible, not silently absent.
+
+## Exit criteria status
+
+- Section 4 evidence: complete (above), with the UDP-sandbox caveat.
+- Sections 1–3: scaffold + CI ready; measurements pending a push to
+  `feunix-main/Lobby` (needs Feunix go-ahead; nothing pushed yet) and
+  a run on Feunix's laptop for RAM/LTSC numbers.
+- No ADR-0001 amendment is forced by the evidence so far. Inner MTU
+  1200 and the stdio/port-pinning/standby invariants held under test.
+- Go/no-go for product code: not yet — waits on Windows measurements.

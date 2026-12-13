@@ -1,0 +1,1 @@
+{"$schema":"https://schema.tauri.app/config/2","app":{"windows":[{"height":800,"label":"main","title":"Lobby Spike 01","width":1280}]},"build":{"frontendDist":"../ui"},"bundle":{"active":true,"targets":["nsis"],"windows":{"webviewInstallMode":{"type":"downloadBootstrapper"}}},"identifier":"asia.moderator.lobby.spike01","productName":"LobbySpike01","version":"0.0.1"}

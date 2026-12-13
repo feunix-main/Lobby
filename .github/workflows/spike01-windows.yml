@@ -1,0 +1,51 @@
+name: spike01-windows
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "spike01/**"
+      - ".github/workflows/spike01-windows.yml"
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: "1.25"
+      - name: netd invariants (race)
+        working-directory: spike01/netd
+        run: go test -race -v -count=1 ./...
+      - name: clippy (all targets)
+        working-directory: spike01/tauri-spike/src-tauri
+        run: cargo clippy --all-targets -- -D warnings
+      - name: build spike app (NSIS, WebView2 downloadBootstrapper)
+        working-directory: spike01/tauri-spike/src-tauri
+        run: |
+          cargo install tauri-cli --version "^2" --locked
+          cargo tauri build --bundles nsis
+      - name: runtime COM cast + airspace smoke
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem -Recurse spike01/tauri-spike/src-tauri/target/release -Filter "lobby-spike01.exe" | Select-Object -First 1
+          $p = Start-Process $exe.FullName -PassThru -RedirectStandardError spike-stderr.log
+          Start-Sleep -Seconds 20
+          if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force }
+          Get-Content spike-stderr.log
+          if (-not (Select-String -Path spike-stderr.log -Pattern "cast ICoreWebView2_3 ok")) { throw "ICoreWebView2_3 cast not evidenced" }
+          if (-not (Select-String -Path spike-stderr.log -Pattern "cast ICoreWebView2_19 ok")) { throw "ICoreWebView2_19 cast not evidenced" }
+      - name: STUN/QUIC leak test (placeholder gate)
+        shell: pwsh
+        run: |
+          Write-Host "TODO(spike01): drive account webview via CDP to a local STUN test page;"
+          Write-Host "assert no non-proxied UDP candidate and QUIC falls back to TCP via CONNECT."
+          Write-Host "Gate intentionally non-blocking until the CDP harness lands; see spike-01-results.md."
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: spike01-nsis
+          path: spike01/tauri-spike/src-tauri/target/release/bundle/nsis/*.exe
+          if-no-files-found: warn

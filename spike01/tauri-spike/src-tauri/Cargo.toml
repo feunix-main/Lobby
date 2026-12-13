@@ -1,0 +1,19 @@
+[package]
+name = "lobby-spike01"
+version = "0.0.1"
+edition = "2021"
+
+[dependencies]
+tauri = { version = "2", features = ["unstable"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+# Pin exact versions matching the wry version bundled with Tauri 2.x;
+# mismatch breaks COM cast() at runtime (ADR-0001). Verify on
+# windows-latest before bumping any of the three.
+webview2-com = "0.39"
+windows = { version = "0.62", features = ["Win32_Foundation"] }
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
