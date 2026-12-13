@@ -101,7 +101,7 @@ fn install_com_hooks(webview: &tauri::Webview, spec: &AccountSpec) {
                 let mut uri = windows::core::PWSTR::null();
                 args.Uri(&mut uri)?;
                 let uri = uri.to_string().unwrap_or_default();
-                if uri == endpoint {
+                if uri == endpoint || uri.trim_end_matches('/') == endpoint.trim_end_matches('/') {
                     let response = args.Response()?;
                     response.SetUserName(&windows::core::HSTRING::from("lobby"))?;
                     response.SetPassword(&windows::core::HSTRING::from(token.as_str()))?;
