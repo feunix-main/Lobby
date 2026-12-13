@@ -121,6 +121,7 @@ fn b64(data: &[u8]) -> String {
 // ---------- Windows process measurement ----------
 #[cfg(windows)]
 mod win {
+    use std::collections::HashMap;
         use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
