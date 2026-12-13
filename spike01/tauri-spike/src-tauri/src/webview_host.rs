@@ -30,9 +30,10 @@ pub fn create_account_webview(
             .parse()
             .unwrap(),
     )
-    .additional_browser_args(
-        "--disable-quic --force-webrtc-ip-handling-policy=disable_non_proxied_udp",
-    );
+    .additional_browser_args(format!(
+        "--disable-quic --force-webrtc-ip-handling-policy=disable_non_proxied_udp --proxy-server=http://127.0.0.1:{}",
+        spec.proxy_port
+    ));
     let webview = window.add_child(builder, position, size)?;
     install_com_hooks(&webview, spec);
     Ok(())
@@ -83,7 +84,8 @@ fn install_com_hooks(webview: &tauri::Webview, spec: &AccountSpec) {
         }
         match core.cast::<ICoreWebView2_19>() {
             Ok(v19) => {
-                let r = v19.SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL);
+                let r =
+                    v19.SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL);
                 eprintln!(
                     "spike01: cast ICoreWebView2_19 ok; SetMemoryUsageTargetLevel(Normal) -> {r:?}"
                 );
@@ -93,8 +95,8 @@ fn install_com_hooks(webview: &tauri::Webview, spec: &AccountSpec) {
         // BasicAuthenticationRequested: answer the proxy token ONLY when
         // the request URI is this account's loopback endpoint, so a
         // website 401 can never receive it.
-        let handler = webview2_com::BasicAuthenticationRequestedEventHandler::create(
-            Box::new(move |_sender, args| {
+        let handler = webview2_com::BasicAuthenticationRequestedEventHandler::create(Box::new(
+            move |_sender, args| {
                 let args = args.expect("args");
                 let mut uri = windows::core::PWSTR::null();
                 args.Uri(&mut uri)?;
@@ -107,11 +109,11 @@ fn install_com_hooks(webview: &tauri::Webview, spec: &AccountSpec) {
                     args.SetCancel(true)?;
                 }
                 Ok(())
-            }),
-        );
+            },
+        ));
         // NewWindowRequested: always handled in-account, never system browser.
-        let nw_handler = webview2_com::NewWindowRequestedEventHandler::create(Box::new(
-            |_sender, args| {
+        let nw_handler =
+            webview2_com::NewWindowRequestedEventHandler::create(Box::new(|_sender, args| {
                 let args = args.expect("args");
                 let mut uri = windows::core::PWSTR::null();
                 args.Uri(&mut uri)?;
@@ -120,8 +122,7 @@ fn install_com_hooks(webview: &tauri::Webview, spec: &AccountSpec) {
                 crate::harness::log_new_window(uri);
                 args.SetHandled(true)?;
                 Ok(())
-            },
-        ));
+            }));
         let mut nw_cookie = 0i64;
         let r = core.add_NewWindowRequested(&nw_handler, &mut nw_cookie);
         eprintln!("spike01: add_NewWindowRequested -> {r:?}");

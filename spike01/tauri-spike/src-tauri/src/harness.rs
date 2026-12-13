@@ -463,9 +463,31 @@ pub async fn run(app: tauri::AppHandle, ids: Vec<String>) -> i32 {
             }
         }
     }
-    measure(&app, "tiered_1active_2warm_11suspended_pass1", &ids, 20);
+    measure(&app, "tiered_1active_2warm_11suspended_pass1", &ids, 30);
     measure(&app, "tiered_1active_2warm_11suspended_pass2", &ids, 10);
 
+    for id in &ids[3..6] {
+        if let Some(wv) = app.get_webview(id) {
+            let id2 = id.clone();
+            let _ = wv.with_webview(move |platform| {
+                #[cfg(windows)]
+                unsafe {
+                    use webview2_com::Microsoft::Web::WebView2::Win32::*;
+                    use windows::core::Interface;
+                    if let Ok(core) = platform.controller().CoreWebView2() {
+                        if let Ok(v) = core.cast::<ICoreWebView2_3>() {
+                            let mut b = windows::core::BOOL(0);
+                            let r = v.IsSuspended(&mut b);
+                            eprintln!("spike01: {id2} IsSuspended={} ({r:?})", b.as_bool());
+                        }
+                    }
+                }
+                #[cfg(not(windows))]
+                let _ = (platform, &id2);
+            });
+        }
+    }
+    std::thread::sleep(Duration::from_secs(2));
     // ---- Leak gate on account-0 ----
     let mut failures: Vec<String> = Vec::new();
     if let Some(wv) = app.get_webview("account-0") {
