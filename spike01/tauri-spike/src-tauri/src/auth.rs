@@ -269,7 +269,7 @@ pub fn handle_proxy_conn(mut s: TcpStream, idx: usize, expected: &str) {
     if method == "CONNECT" {
         let _ = write!(s, "HTTP/1.1 200 Connection Established\r\n\r\n");
         if target.contains("lobby-spike.invalid") {
-            if let Ok(mut origin) = TcpStream::connect(("127.0.0.1", ORIGIN_PORT)) {
+            if let Ok(origin) = TcpStream::connect(("127.0.0.1", ORIGIN_PORT)) {
                 relay(s, origin);
             }
         }
