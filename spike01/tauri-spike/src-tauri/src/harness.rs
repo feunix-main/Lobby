@@ -2,7 +2,6 @@
 //! Emits JSON lines to stderr and $LOBBY_SPIKE_OUT (default spike01-harness.jsonl).
 //! Exit code 0 only if every leak gate passes.
 
-use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::Mutex;
@@ -122,8 +121,7 @@ fn b64(data: &[u8]) -> String {
 // ---------- Windows process measurement ----------
 #[cfg(windows)]
 mod win {
-    use std::collections::HashMap;
-    use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
         TH32CS_SNAPPROCESS,
@@ -371,7 +369,7 @@ fn com_action(app: &tauri::AppHandle, id: &str, action: &'static str) {
                             if let Ok(v) = core.cast::<ICoreWebView2_3>() {
                                 let handler =
                                     webview2_com::TrySuspendCompletedHandler::create(Box::new(
-                                        |ok| {
+                                        |_sender, ok| {
                                             eprintln!("spike01: TrySuspend completed ok={ok:?}");
                                             Ok(())
                                         },
