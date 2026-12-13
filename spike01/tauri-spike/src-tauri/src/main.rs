@@ -1,6 +1,7 @@
 // Lobby Spike 01 host: 14 child account webviews + airspace hide.
 // Clean-room, MIT.
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// Spike build keeps the console subsystem so CI can capture cast evidence
+// on stderr; the product build will use the windows subsystem.
 
 mod webview_host;
 
@@ -49,6 +50,16 @@ async fn set_account_visible(
 
 fn main() {
     tauri::Builder::default()
+        .setup(|app| {
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                match spawn_accounts(handle).await {
+                    Ok(msg) => eprintln!("spike01: {msg}"),
+                    Err(e) => eprintln!("spike01: spawn_accounts FAILED: {e}"),
+                }
+            });
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             spawn_accounts,
             set_account_visible
