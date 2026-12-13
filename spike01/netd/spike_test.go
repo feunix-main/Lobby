@@ -12,6 +12,8 @@ import (
 	"net/http"
 	"net/netip"
 	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -36,7 +38,11 @@ type daemon struct {
 
 func buildDaemon(t *testing.T) string {
 	t.Helper()
-	bin := t.TempDir() + "/netd-spike"
+	name := "netd-spike"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	bin := filepath.Join(t.TempDir(), name)
 	out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput()
 	if err != nil {
 		t.Fatalf("build: %v\n%s", err, out)
