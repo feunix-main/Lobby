@@ -32,7 +32,7 @@ try{const r=await fetch('/api/post',{method:'POST',body:'post-body-42'});out.pos
 try{out.ws=await new Promise((res,rej)=>{const w=new WebSocket('ws://auth2.lobby-spike.invalid:23201/ws');const t=setTimeout(()=>rej('ws-timeout'),8000);w.onopen=()=>w.send('ping-auth');w.onmessage=m=>{clearTimeout(t);res('msg:'+m.data);w.close();};w.onerror=()=>{clearTimeout(t);rej('ws-error');};});}catch(e){out.ws='error '+e;}\
 try{const r=await fetch('/api/unauth');out.unauth='status '+r.status;}catch(e){out.unauth='error '+e;}\
 try{await fetch('https://connect-canary.lobby-spike.invalid/probe');out.connect='fetched';}catch(e){out.connect='error';}\
-await fetch('http://127.0.0.1:23200/report-auth',{method:'POST',body:JSON.stringify(out)});\
+await fetch('/report-auth',{method:'POST',body:JSON.stringify(out)});\
 document.title='auth-done';})();</script></body></html>";
 
 fn read_request(s: &mut TcpStream) -> Option<(String, Vec<u8>)> {
@@ -104,6 +104,14 @@ fn handle_origin(mut s: TcpStream) {
         "origin {first} authorization_present={} proxy_token_leaked={leak}",
         !authz.is_empty()
     ));
+    if path == "/report-auth" {
+        record_auth_report(String::from_utf8_lossy(&body).to_string());
+        let _ = write!(
+            s,
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        );
+        return;
+    }
     if path == "/ws" {
         if let Some(key) = header(&head, "sec-websocket-key") {
             let accept = ws_accept(key);
@@ -268,7 +276,9 @@ pub fn handle_proxy_conn(mut s: TcpStream, idx: usize, expected: &str) {
     let target = parts.next().unwrap_or("");
     if method == "CONNECT" {
         let _ = write!(s, "HTTP/1.1 200 Connection Established\r\n\r\n");
-        if target.contains("lobby-spike.invalid") {
+        // Relay only the WebSocket tunnel (origin port); canary
+        // CONNECTs close after 200 so TLS fails fast, by design.
+        if target.ends_with(&format!(":{ORIGIN_PORT}")) {
             if let Ok(origin) = TcpStream::connect(("127.0.0.1", ORIGIN_PORT)) {
                 relay(s, origin);
             }
@@ -378,7 +388,7 @@ pub fn run_phase(app: &tauri::AppHandle, proxy_port: u16) -> Vec<String> {
         "fetch": ok("/api/fetch"),
         "xhr": ok("/api/xhr"),
         "post": ok("POST") && ok("/api/post"),
-        "websocket_upgrade": ok("/ws"),
+        "websocket_upgrade": ok(&format!("CONNECT auth2.lobby-spike.invalid:{ORIGIN_PORT}")) && origin.iter().any(|l| l.contains("GET /ws")),
         "https_connect": ok("CONNECT connect-canary.lobby-spike.invalid"),
     });
     for (name, v) in classes.as_object().unwrap() {

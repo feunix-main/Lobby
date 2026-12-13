@@ -482,7 +482,7 @@ pub async fn run(app: tauri::AppHandle, ids: Vec<String>) -> i32 {
         );
     }
     let mut report = String::new();
-    for _ in 0..40 {
+    for _ in 0..80 {
         std::thread::sleep(Duration::from_millis(500));
         if let Some(r) = REPORTS.lock().unwrap().last() {
             report = r.clone();
