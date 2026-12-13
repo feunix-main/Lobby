@@ -93,8 +93,8 @@ fn install_com_hooks(webview: &tauri::Webview, spec: &AccountSpec) {
         // BasicAuthenticationRequested: answer the proxy token ONLY when
         // the request URI is this account's loopback endpoint, so a
         // website 401 can never receive it.
-        let handler =
-            BasicAuthenticationRequestedEventHandler::create(Box::new(move |_sender, args| {
+        let handler = webview2_com::BasicAuthenticationRequestedEventHandler::create(
+            Box::new(move |_sender, args| {
                 let args = args.expect("args");
                 let mut uri = windows::core::PWSTR::null();
                 args.Uri(&mut uri)?;
@@ -107,9 +107,15 @@ fn install_com_hooks(webview: &tauri::Webview, spec: &AccountSpec) {
                     args.SetCancel(true)?;
                 }
                 Ok(())
-            }));
+            }),
+        );
         let mut token_cookie = 0i64;
-        let r = core.add_BasicAuthenticationRequested(&handler, &mut token_cookie);
-        eprintln!("spike01: add_BasicAuthenticationRequested -> {r:?}");
+        match core.cast::<ICoreWebView2_10>() {
+            Ok(v10) => {
+                let r = v10.add_BasicAuthenticationRequested(&handler, &mut token_cookie);
+                eprintln!("spike01: add_BasicAuthenticationRequested -> {r:?}");
+            }
+            Err(e) => eprintln!("spike01: cast ICoreWebView2_10 FAILED: {e}"),
+        }
     });
 }
