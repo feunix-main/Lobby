@@ -83,9 +83,9 @@ fn install_com_hooks(webview: &tauri::Webview, spec: &AccountSpec) {
         }
         match core.cast::<ICoreWebView2_19>() {
             Ok(v19) => {
-                let r = v19.SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
+                let r = v19.SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL);
                 eprintln!(
-                    "spike01: cast ICoreWebView2_19 ok; SetMemoryUsageTargetLevel(Low) -> {r:?}"
+                    "spike01: cast ICoreWebView2_19 ok; SetMemoryUsageTargetLevel(Normal) -> {r:?}"
                 );
             }
             Err(e) => eprintln!("spike01: cast ICoreWebView2_19 FAILED: {e}"),
@@ -109,6 +109,22 @@ fn install_com_hooks(webview: &tauri::Webview, spec: &AccountSpec) {
                 Ok(())
             }),
         );
+        // NewWindowRequested: always handled in-account, never system browser.
+        let nw_handler = webview2_com::NewWindowRequestedEventHandler::create(Box::new(
+            |_sender, args| {
+                let args = args.expect("args");
+                let mut uri = windows::core::PWSTR::null();
+                args.Uri(&mut uri)?;
+                let uri = uri.to_string().unwrap_or_default();
+                eprintln!("spike01: NewWindowRequested handled in-account: {uri}");
+                crate::harness::log_new_window(uri);
+                args.SetHandled(true)?;
+                Ok(())
+            },
+        ));
+        let mut nw_cookie = 0i64;
+        let r = core.add_NewWindowRequested(&nw_handler, &mut nw_cookie);
+        eprintln!("spike01: add_NewWindowRequested -> {r:?}");
         let mut token_cookie = 0i64;
         match core.cast::<ICoreWebView2_10>() {
             Ok(v10) => {
