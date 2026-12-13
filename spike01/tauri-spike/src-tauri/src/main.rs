@@ -1,6 +1,7 @@
 // Lobby Spike 01 host: 14 child account webviews + RAM/leak harness.
 // Clean-room, MIT. Console subsystem kept so CI captures evidence.
 
+mod auth;
 mod harness;
 mod webview_host;
 

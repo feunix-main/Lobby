@@ -17,7 +17,15 @@ pub fn log_new_window(uri: String) {
     NEW_WINDOW.lock().unwrap().push(uri);
 }
 
-fn emit(v: serde_json::Value) {
+pub fn record_proxy(line: String) {
+    PROXY_LOG.lock().unwrap().push(line);
+}
+
+pub fn proxy_log() -> Vec<String> {
+    PROXY_LOG.lock().unwrap().clone()
+}
+
+pub fn emit(v: serde_json::Value) {
     let line = v.to_string();
     eprintln!("SPIKEJSON {line}");
     let path =
@@ -59,7 +67,12 @@ pub fn start_servers(proxy_ports: &[u16], tokens: &[String]) {
                 let mut buf = [0u8; 65536];
                 let n = s.read(&mut buf).unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]).to_string();
-                let body = if req.starts_with("POST /report") {
+                let body = if req.starts_with("POST /report-auth") {
+                    if let Some(i) = req.find("\r\n\r\n") {
+                        crate::auth::record_auth_report(req[i + 4..].to_string());
+                    }
+                    "{}".to_string()
+                } else if req.starts_with("POST /report") {
                     if let Some(i) = req.find("\r\n\r\n") {
                         REPORTS.lock().unwrap().push(req[i + 4..].to_string());
                     }
@@ -73,50 +86,21 @@ pub fn start_servers(proxy_ports: &[u16], tokens: &[String]) {
             });
         }
     });
-    // Per-account CONNECT proxies recording requests, token-guarded (407).
+    // Per-account authenticated proxies (407 + token), forwarding to
+    // the local origin / tunneling CONNECT. See auth.rs.
+    crate::auth::start_origin();
     for (idx, (port, token)) in proxy_ports.iter().zip(tokens).enumerate() {
         let listener = TcpListener::bind(("127.0.0.1", *port)).expect("bind proxy");
         let expected = format!("Basic {}", b64(format!("lobby:{token}").as_bytes()));
         std::thread::spawn(move || {
-            for mut s in listener.incoming().flatten() {
+            for s in listener.incoming().flatten() {
                 let expected = expected.clone();
-                std::thread::spawn(move || {
-                    let mut buf = [0u8; 16384];
-                    let n = s.read(&mut buf).unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
-                    let first = req.lines().next().unwrap_or("").to_string();
-                    if !req.contains(&expected) {
-                        PROXY_LOG
-                            .lock()
-                            .unwrap()
-                            .push(format!("acct{idx} 407 {first}"));
-                        let _ = write!(s, "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"lobby\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-                        return;
-                    }
-                    PROXY_LOG
-                        .lock()
-                        .unwrap()
-                        .push(format!("acct{idx} OK {first}"));
-                    if first.starts_with("CONNECT") {
-                        // Record hostname (DNS-at-proxy evidence), then close:
-                        // TLS to a canary cannot complete, by design.
-                        let _ = write!(s, "HTTP/1.1 200 Connection Established\r\n\r\n");
-                    } else {
-                        let body = "canary-ok";
-                        let _ = write!(
-                            s,
-                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            body.len(),
-                            body
-                        );
-                    }
-                });
+                std::thread::spawn(move || crate::auth::handle_proxy_conn(s, idx, &expected));
             }
         });
     }
 }
-
-fn b64(data: &[u8]) -> String {
+pub fn b64(data: &[u8]) -> String {
     const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
     for c in data.chunks(3) {
@@ -570,6 +554,10 @@ pub async fn run(app: tauri::AppHandle, ids: Vec<String>) -> i32 {
         "failures":failures
     }));
 
+    // Proxy-auth navigation gate on account-0 (proxy port 23100).
+    let auth_failures = crate::auth::run_phase(&app, 23100);
+    failures.extend(auth_failures);
+
     // Discarded tier: close suspended accounts, measure remainder.
     for id in &ids[3..] {
         if let Some(wv) = app.get_webview(id) {
@@ -577,7 +565,7 @@ pub async fn run(app: tauri::AppHandle, ids: Vec<String>) -> i32 {
         }
     }
     measure(&app, "discarded_11_closed_1active_2warm", &ids[..3], 15);
-    emit(serde_json::json!({"kind":"done","leak_failures":failures.len()}));
+    emit(serde_json::json!({"kind":"done","gate_failures":failures.len(),"failures":failures}));
     if failures.is_empty() {
         0
     } else {

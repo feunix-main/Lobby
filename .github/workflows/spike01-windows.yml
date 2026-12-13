@@ -26,7 +26,7 @@ jobs:
       - name: build spike app (release exe; NSIS proven in run 49089425432)
         working-directory: spike01/tauri-spike/src-tauri
         run: cargo build --release
-      - name: RAM + leak harness (gate)
+      - name: RAM + leak + proxy-auth navigation harness (gate)
         shell: pwsh
         timeout-minutes: 10
         env:
@@ -39,7 +39,7 @@ jobs:
           if (Test-Path spike01-harness.jsonl) { Get-Content spike01-harness.jsonl }
           if (-not (Select-String -Path spike-stderr.log -Pattern "cast ICoreWebView2_3 ok")) { throw "ICoreWebView2_3 cast not evidenced" }
           if (-not (Select-String -Path spike-stderr.log -Pattern "cast ICoreWebView2_19 ok")) { throw "ICoreWebView2_19 cast not evidenced" }
-          if ($p.ExitCode -ne 0) { throw "leak gate failed, exit $($p.ExitCode)" }
+          if ($p.ExitCode -ne 0) { throw "harness gate failed, exit $($p.ExitCode)" }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: spike01-evidence
