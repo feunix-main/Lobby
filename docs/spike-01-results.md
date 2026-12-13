@@ -151,3 +151,48 @@ Still NOT measured: 14-environment RAM (runner + Feunix laptop),
 airspace/geometry visual QA at 100%/125%, LTSC 19044 install without
 preinstalled WebView2 Runtime, STUN/QUIC/DNS leak gates,
 NewWindowRequested behavior. No ADR-0001 amendment forced so far.
+
+## RAM + leak harness (2026-12-13, windows-latest) — MEASURED
+
+Harness in `spike01/tauri-spike/src-tauri/src/harness.rs`, gate step
+replaces the placeholder; CI fails on leak (exit code). Page per
+account: local heavy page on 127.0.0.1 (24 MiB JS heap + 6000 DOM
+rows + canvas), no external logins. Metric: summed PrivateUsage of
+each account browser process tree (BrowserProcessId + one
+CreateToolhelp32Snapshot map + GetProcessMemoryInfo), 6 processes
+per account (browser root ~29-34 MiB, descendants ~90-111 MiB).
+WebView2 runtime 158.0.4370.61. Two passes per phase, stable
+within ~8 MiB total.
+
+| Phase | Accounts MiB | Host MiB | Main chrome MiB |
+|---|---|---|---|
+| Baseline chrome only | 0 | 5.3 | 86.7 |
+| All 14 Normal pass1/pass2 | 1911 / 1919 | 8.1 | 89 |
+| 1 Active + 2 Warm(Low) + 11 Suspended pass1/pass2 | 1767 / 1767 | 8.0 | 86 |
+| 11 Discarded (closed), 1 Active + 2 Warm | 385 | 7.9 | 87 |
+
+Per account: Normal ~131-145 MiB; Warm ~127-130; Suspended
+(IsSuspended=true verified, TrySuspend completed ok) ~121-130.
+Suspend saves only ~10 MiB/account vs Normal; the environment
+overhead dominates. Discard is the real lever: 1 Active + 2 Warm
++ chrome + host = ~480 MiB total. The 1 Active + max 2 Warm cap
+holds comfortably IF the rest are Discarded, not merely Suspended;
+14 live environments = ~2.0 GiB total, too much beside other apps
+on 7.7 GB. ADR implication: lifecycle default for idle accounts
+should be Discard (profile on disk, reload on switch), Suspended
+only as a short grace tier. windows-latest is not Feunix's N100
+LTSC laptop; real-machine number still pending.
+
+Leak gate (run 49099696004, commit 3ee88a0, SUCCESS; also
+49098995867): WebRTC ICE candidates [] (none gathered under
+disable_non_proxied_udp flag + pre-written Preferences), no
+non-loopback UDP endpoints owned by browser process trees, DNS
+canary hostname arrived at the token-guarded CONNECT proxy
+(407 then authenticated GET), HTTPS canary arrived as TCP CONNECT
+under --disable-quic (no HTTP/3 server in harness; method limit),
+window.open fired NewWindowRequested and was handled in-account
+(no system browser). Finding: WebView2 background service CONNECTs
+(config.edge.skype.com, edge.microsoft.com) reached the proxy but
+never presented the token (41x 407, no authenticated retry) while
+page fetch auth worked; product must verify proxy auth on real
+site navigation and background requests before relying on it.
