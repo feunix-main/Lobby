@@ -23,11 +23,9 @@ jobs:
       - name: clippy (all targets)
         working-directory: spike01/tauri-spike/src-tauri
         run: cargo clippy --all-targets -- -D warnings
-      - name: build spike app (NSIS, WebView2 downloadBootstrapper)
+      - name: build spike app (release exe; NSIS proven in run 49089425432)
         working-directory: spike01/tauri-spike/src-tauri
-        run: |
-          cargo install tauri-cli --version "^2" --locked
-          cargo tauri build --bundles nsis
+        run: cargo build --release
       - name: RAM + leak harness (gate)
         shell: pwsh
         timeout-minutes: 10

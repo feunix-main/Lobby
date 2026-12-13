@@ -30,10 +30,10 @@ pub fn create_account_webview(
             .parse()
             .unwrap(),
     )
-    .additional_browser_args(format!(
+    .additional_browser_args(Box::leak(format!(
         "--disable-quic --force-webrtc-ip-handling-policy=disable_non_proxied_udp --proxy-server=http://127.0.0.1:{}",
         spec.proxy_port
-    ));
+    ).into_boxed_str()));
     let webview = window.add_child(builder, position, size)?;
     install_com_hooks(&webview, spec);
     Ok(())
