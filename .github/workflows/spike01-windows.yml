@@ -23,9 +23,11 @@ jobs:
       - name: clippy (all targets)
         working-directory: spike01/tauri-spike/src-tauri
         run: cargo clippy --all-targets -- -D warnings
-      - name: build spike app (release exe; NSIS proven in run 49089425432)
+      - name: build spike app (NSIS installer, WebView2 downloadBootstrapper)
         working-directory: spike01/tauri-spike/src-tauri
-        run: cargo build --release
+        run: |
+          cargo install tauri-cli --version "^2" --locked
+          cargo tauri build --bundles nsis
       - name: RAM + leak + proxy-auth navigation harness (gate)
         shell: pwsh
         timeout-minutes: 10
@@ -44,8 +46,12 @@ jobs:
         with:
           name: spike01-evidence
           path: |
-            spike01/tauri-spike/src-tauri/target/release/bundle/nsis/*.exe
             spike01-harness.jsonl
             spike-stderr.log
           if-no-files-found: warn
         if: always()
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: spike01-nsis
+          path: spike01/tauri-spike/src-tauri/target/release/bundle/nsis/*.exe
+          if-no-files-found: error
