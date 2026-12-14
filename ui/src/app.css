@@ -110,6 +110,70 @@ body {
   background-clip: padding-box;
 }
 
+/* Frosted Smoked Stone-Glass material (DESIGN.md v7.0.1):
+   static 128px grain veil, no backdrop-filter, no double-stacking.
+   The child WebView2 HWND draws above HTML chrome, so the veil
+   textures chrome surfaces only. */
+body::after {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  pointer-events: none;
+  background-image: var(--grain);
+  background-size: 128px 128px;
+  opacity: 0.056;
+}
+
+/* Diagonal sheen + top/left refraction rim on Paper B. */
+.paper-b {
+  border: 1px solid rgba(216, 200, 182, 0.1);
+}
+.paper-b::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: linear-gradient(
+    135deg,
+    rgba(228, 216, 202, 0.045) 0%,
+    rgba(228, 216, 202, 0) 42%
+  );
+  box-shadow:
+    inset 0 1px 0 var(--rim-strong),
+    inset 1px 0 0 var(--rim-soft);
+  border-radius: inherit;
+}
+
+/* Exactly two plain tapered sidebar hairlines. */
+.hairline-tapered {
+  height: 1px;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    var(--line2) 18%,
+    var(--line2) 82%,
+    transparent
+  );
+}
+
+/* Press feedback: scale 0.985 in 65ms, release 150ms. */
+.pressable {
+  transition:
+    transform 150ms var(--ease-out),
+    background-color 150ms var(--ease-out),
+    color 150ms var(--ease-out);
+}
+.pressable:active {
+  transform: scale(0.985);
+  transition-duration: 65ms;
+}
+
+/* Soft espresso text-shadow for headings/active names only. */
+.heading-shadow {
+  text-shadow: 0 1px 2px rgba(4, 3, 2, 0.45);
+}
+
 @media (prefers-reduced-motion: reduce) {
   * {
     transition: none;
