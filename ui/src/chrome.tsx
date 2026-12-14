@@ -1,4 +1,10 @@
 import { useEffect, useRef, useState } from "react";
+import {
+  LeakCheckRow,
+  type LeakState,
+  UpdateRow,
+  type UpdateState,
+} from "./edge";
 
 /**
  * PR3 chrome views: Settings / Pools / Logs full-area tabs and
@@ -219,9 +225,29 @@ function Row({
 
 export function SettingsView({
   onConfirmVaultExport,
+  onConfirmVaultImport,
+  vaultErrorSeed = null,
+  vaultAttempts = 0,
+  update,
+  onUpdateDownload,
+  onUpdateLater,
+  onUpdateRetry,
+  onUpdateLog,
+  onUpdateRestart,
+  onUpdateCheck,
   cselectOpen = false,
 }: {
   onConfirmVaultExport: () => void;
+  onConfirmVaultImport: () => void;
+  vaultErrorSeed?: string | null;
+  vaultAttempts?: number;
+  update: UpdateState;
+  onUpdateDownload: () => void;
+  onUpdateLater: () => void;
+  onUpdateRetry: () => void;
+  onUpdateLog: () => void;
+  onUpdateRestart: () => void;
+  onUpdateCheck: () => void;
   cselectOpen?: boolean;
 }) {
   const [idle, setIdle] = useState("discard");
@@ -229,7 +255,8 @@ export function SettingsView({
   const [confirmDiscard, setConfirmDiscard] = useState(true);
   const [reduceMotion, setReduceMotion] = useState(false);
   const [passphrase, setPassphrase] = useState("");
-  const [vaultError, setVaultError] = useState<string | null>(null);
+  const [vaultError] = useState<string | null>(vaultErrorSeed);
+  const passphraseRef = useRef<HTMLInputElement>(null);
 
   // Routine feedback is an inline crossfade beside the action
   // (DESIGN.md section 4): no notification in the 272px sidebar,
@@ -324,6 +351,7 @@ export function SettingsView({
           Vault passphrase
         </label>
         <input
+          ref={passphraseRef}
           id="vault-passphrase"
           type="password"
           value={passphrase}
@@ -335,13 +363,8 @@ export function SettingsView({
         <button
           type="button"
           className="chrome-button pressable px-3 py-2 text-ink1"
-          onClick={() => {
-            // EDGE-STATES section 3 copy: one message, no crypto detail.
-            setVaultError(
-              "Passphrase tidak membuka vault ini. Periksa lagi, atau pilih file lain.",
-            );
-            setPassphrase("");
-          }}
+          onClick={onConfirmVaultImport}
+          disabled={vaultAttempts >= 3}
         >
           Import vault
         </button>
@@ -351,6 +374,16 @@ export function SettingsView({
           {vaultError}
         </p>
       ) : null}
+      <h2 className="heading-shadow pt-6 text-[13px] font-semibold">Updates</h2>
+      <UpdateRow
+        state={update}
+        onDownload={onUpdateDownload}
+        onLater={onUpdateLater}
+        onRetry={onUpdateRetry}
+        onLog={onUpdateLog}
+        onRestart={onUpdateRestart}
+        onCheck={onUpdateCheck}
+      />
       <div className="flex items-center gap-3 pt-6">
         <button
           type="button"
@@ -393,12 +426,56 @@ interface Pool {
 const POOL_SEED: Pool[] = [
   { id: "p-1", name: "Proton Free NL", kind: "WireGuard", status: "Standby" },
   { id: "p-2", name: "Proton Free JP", kind: "WireGuard", status: "Standby" },
-  { id: "p-3", name: "Direct", kind: "Direct", status: "Standby" },
+  { id: "p-3", name: "Direct", kind: "No proxy", status: "Standby" },
 ];
 
-export function PoolsView() {
+export function PoolsView({
+  leakState = "unverified",
+  onKickSlot,
+  onSuspendActive,
+}: {
+  leakState?: LeakState;
+  onKickSlot: (poolName: string) => void;
+  onSuspendActive: (() => void) | null;
+}) {
   const [mode, setMode] = useState("wireguard");
+  const [pools, setPools] = useState<Pool[]>(POOL_SEED);
+  const [leak, setLeak] = useState<LeakState>(leakState);
   const [importError, setImportError] = useState<string | null>(null);
+  const [duplicate, setDuplicate] = useState<string | null>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
+
+  // Section 2: atomic import, safe cause only, never key values.
+  // A config enters the pool only after both sections parse; a
+  // failed file never reaches Standby and triggers no traffic.
+  const importFile = async (file: File) => {
+    const text = await file.text();
+    const name = file.name.replace(/\.conf$/i, "");
+    if (!text.includes("[Interface]") || !text.includes("[Peer]")) {
+      setDuplicate(null);
+      setImportError(
+        "This file is not a WireGuard config Lobby can read. The [Interface] or [Peer] section was not found.",
+      );
+      return;
+    }
+    const existing = pools.find((pool) => pool.name === name);
+    if (existing) {
+      setImportError(null);
+      setDuplicate(existing.name);
+      return;
+    }
+    setImportError(null);
+    setDuplicate(null);
+    setPools((prev) => [
+      ...prev,
+      {
+        id: `p-${prev.length + 1}`,
+        name,
+        kind: "WireGuard",
+        status: "Standby",
+      },
+    ]);
+  };
   return (
     <section aria-label="Proxy Pools">
       <h1 className="heading-shadow text-[15px] font-semibold tracking-[-0.014em]">
@@ -428,7 +505,7 @@ export function PoolsView() {
         </Row>
       </div>
       <ul className="pt-2">
-        {POOL_SEED.map((pool) => (
+        {pools.map((pool) => (
           <li
             key={pool.id}
             className="chrome-row flex items-center justify-between gap-4 py-3"
@@ -441,34 +518,65 @@ export function PoolsView() {
               <span className="truncate text-ink1">{pool.name}</span>
               <span className="text-ink4">{pool.kind}</span>
             </span>
-            <span className="font-mono text-[11px] text-ink3">
-              {pool.status} · —
+            <span className="flex items-center gap-3">
+              <span className="font-mono text-[11px] text-ink3">
+                {pool.status} · —
+              </span>
+              {pool.kind === "WireGuard" ? (
+                <button
+                  type="button"
+                  className="chrome-button pressable px-3 py-1.5 text-ink1"
+                  onClick={() => onKickSlot(pool.name)}
+                >
+                  Activate
+                </button>
+              ) : null}
             </span>
           </li>
         ))}
       </ul>
       <div className="flex flex-wrap items-center gap-2 pt-4">
+        <input
+          ref={fileRef}
+          type="file"
+          accept=".conf"
+          className="sr-only"
+          aria-label="WireGuard config file"
+          aria-describedby={importError ? "pool-import-error" : undefined}
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            if (file) void importFile(file);
+            e.target.value = "";
+          }}
+        />
         <button
           type="button"
           className="chrome-button pressable px-3 py-2 text-ink1"
           aria-describedby={importError ? "pool-import-error" : undefined}
-          onClick={() =>
-            // EDGE-STATES section 2 copy, no key material shown.
-            setImportError(
-              "File ini bukan config WireGuard yang bisa dibaca Lobby.",
-            )
-          }
+          onClick={() => fileRef.current?.click()}
         >
           Import .conf
         </button>
-        {importError ? (
-          <button
-            type="button"
-            className="chrome-button pressable px-3 py-2 text-ink2"
-            onClick={() => setImportError(null)}
-          >
-            Pilih file lain
-          </button>
+        {importError || duplicate ? (
+          <>
+            <button
+              type="button"
+              className="chrome-button pressable px-3 py-2 text-ink2"
+              onClick={() => fileRef.current?.click()}
+            >
+              Choose another file
+            </button>
+            <button
+              type="button"
+              className="chrome-button pressable px-3 py-2 text-ink2"
+              onClick={() => {
+                setImportError(null);
+                setDuplicate(null);
+              }}
+            >
+              Cancel
+            </button>
+          </>
         ) : null}
       </div>
       {importError ? (
@@ -476,6 +584,51 @@ export function PoolsView() {
           {importError}
         </p>
       ) : null}
+      {duplicate ? (
+        <div className="pt-2">
+          <p role="alert" className="text-crimson">
+            This config is already in the pool as {duplicate}.
+          </p>
+          <div className="flex gap-2 pt-2">
+            <button
+              type="button"
+              className="chrome-button pressable px-3 py-2 text-ink1"
+              onClick={() => setDuplicate(null)}
+            >
+              View config
+            </button>
+            <button
+              type="button"
+              className="chrome-button pressable px-3 py-2 text-ink1"
+              onClick={() => {
+                setPools((prev) => [
+                  ...prev,
+                  {
+                    id: `p-${prev.length + 1}`,
+                    name: `${duplicate} copy`,
+                    kind: "WireGuard",
+                    status: "Standby",
+                  },
+                ]);
+                setDuplicate(null);
+              }}
+            >
+              Import as a copy
+            </button>
+          </div>
+        </div>
+      ) : null}
+      <h2 className="heading-shadow pt-6 text-[13px] font-semibold">
+        Leak-check
+      </h2>
+      <LeakCheckRow
+        state={leak}
+        path="WebRTC/DNS"
+        checkedAt={null}
+        onRun={() => setLeak("unverified")}
+        onPools={() => {}}
+        onSuspend={onSuspendActive}
+      />
     </section>
   );
 }
@@ -542,6 +695,16 @@ export function ConfirmationView({
   confirmation: Confirmation;
   onCancel: () => void;
 }) {
+  const cancelRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    // Safe action takes initial focus; Escape cancels natively.
+    cancelRef.current?.focus();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onCancel();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onCancel]);
   return (
     <section aria-label={confirmation.title} className="max-w-[560px]">
       <h1 className="heading-shadow text-[15px] font-semibold tracking-[-0.014em]">
@@ -557,11 +720,12 @@ export function ConfirmationView({
           {confirmation.confirmLabel}
         </button>
         <button
+          ref={cancelRef}
           type="button"
           className="chrome-button pressable px-4 py-2 text-ink1"
           onClick={onCancel}
         >
-          Batal
+          Cancel
         </button>
       </div>
     </section>

@@ -8,6 +8,7 @@ license.workspace = true
 lobby-core = { path = "../crates/lobby-core" }
 tauri = { version = "2", features = ["unstable"] }
 tauri-plugin-single-instance = "2"
+tauri-plugin-updater = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
@@ -22,6 +23,8 @@ windows = { version = "0.62", features = [
   "Win32_System_JobObjects",
   "Win32_System_ProcessStatus",
   "Win32_System_Threading",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
 ] }
 
 [build-dependencies]

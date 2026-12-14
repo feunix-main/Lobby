@@ -10,7 +10,15 @@
 use std::collections::HashMap;
 
 /// Maximum simultaneously Warm characters.
-pub const MAX_WARM: usize = 2;
+const MAX_WARM: usize = 2;
+
+/// P1-1 invariant for the Proton slot-kick confirmation: the
+/// Character holding the slot and the Character taking it must
+/// be different, non-empty ids. A destructive confirmation is
+/// never ambiguous about who loses the tunnel.
+pub fn slot_kick_is_coherent(holder_id: &str, target_id: &str) -> bool {
+    !holder_id.is_empty() && !target_id.is_empty() && holder_id != target_id
+}
 /// How long a Suspended character may stay suspended before it is
 /// discarded. Suspended measured close to Normal RAM in Spike 01,
 /// so the grace stays short.
@@ -489,5 +497,12 @@ mod tests {
         // Missing usage entries contribute 0, cycles cannot loop.
         let cyclic: HashMap<u32, u32> = [(10, 11), (11, 10)].into();
         assert_eq!(sum_private_usage(10, &cyclic, &usage), 150);
+    }
+    #[test]
+    fn slot_kick_holder_must_differ_from_target() {
+        assert!(slot_kick_is_coherent("c-2", "c-1"));
+        assert!(!slot_kick_is_coherent("c-1", "c-1"));
+        assert!(!slot_kick_is_coherent("", "c-1"));
+        assert!(!slot_kick_is_coherent("c-2", ""));
     }
 }

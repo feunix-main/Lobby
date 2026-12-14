@@ -368,3 +368,25 @@ body::after {
 .inline-feedback {
   animation: info-bar-text 120ms var(--ease-out);
 }
+
+/* Info-bar action (PR5 carried note): hover and keyboard focus
+   are visible on the plum strip, border stays constant so the
+   strip never pops or reflows. */
+.info-bar-action {
+  transition:
+    background-color 150ms var(--ease-out),
+    color 150ms var(--ease-out),
+    border-color 150ms var(--ease-out);
+}
+.info-bar-action:hover {
+  background: color-mix(in srgb, var(--plum-diamond) 22%, transparent);
+  border-color: color-mix(in srgb, var(--plum-dim) 55%, transparent);
+  color: var(--plum-ink);
+}
+.info-bar-action:focus-visible {
+  background: color-mix(in srgb, var(--plum-diamond) 22%, transparent);
+  border-color: var(--accent);
+  color: var(--plum-ink);
+  outline: 1px solid var(--accent);
+  outline-offset: 1px;
+}

@@ -174,3 +174,33 @@ Rasio terhadap chassis `#16130F` / canvas `#171410` / surface
 `--accent-ink` di atas `--accent` 8.28. Semua token teks lulus AA
 teks normal (≥4.5:1) di ketiga permukaan; tidak ada token `faint`
 era lama. Label status tetap `--ink3` ke atas.
+
+## 11. Addendum A1 — Proton slot kick confirmation (full-area chrome view)
+
+Title: "Move the Proton slot?"
+Body: "<Character A> is using the Proton slot via <active config>. Activating <new config> for <Character B> will stop the <Character A> tunnel and pause its session. Other Characters do not change." When the slot is shared (refcount > 1), the body names every affected Character, one per line. The holder and the target are always different Characters (holder != target invariant, unit-tested in lobby-core).
+Actions: "Move slot to <Character B>" and "Cancel" (initial focus on Cancel). After the move: inline feedback in the status bar; the Character that lost the slot enters Standby/Fail-Closed according to its state, never silently falling back to Direct.
+
+## 12. Addendum A2 — External link confirmation (full-area chrome view)
+
+Title: "Open link outside Lobby?"
+Body: "This link will open in the system browser, outside the <Character> session and connection route in Lobby." Below it the full URL as a mono readout that can be read whole (wrapping, never silently truncated).
+Actions: "Open in system browser", "Copy link", "Cancel" (initial focus on Cancel). It never opens automatically; only from an explicit user click in the account webview intercepted by the host.
+
+## 13. Addendum A3 — Vault export (full-area chrome view)
+
+Title: "Export vault"
+Body: "The vault file contains your Characters and proxy configs, locked with the passphrase you set here. Anyone with the file and its passphrase can open its contents."
+Fields: passphrase + repeat passphrase, inline crimson error plus text when they do not match or are empty; the export button stays disabled until both are filled and match, with a readable reason. Actions: "Export vault" and "Cancel". On success: inline status-bar feedback naming the file only, without the full path.
+
+## 14. Addendum A4 — Vault import, replace confirmation (full-area chrome view; passphrase error stays section 3)
+
+Title: "Import this vault?"
+Body: names the number of Characters and configs inside the file, then: "The current vault is replaced only after the import fully succeeds. If it fails, the current vault does not change."
+Actions: "Import and replace" and "Cancel" (initial focus on Cancel).
+
+## 15. Addendum A5 — WebView2 Runtime missing (full-area chrome view, completing section 9)
+
+Title: "WebView2 Runtime is not installed"
+Body: "Lobby needs the Microsoft Edge WebView2 Runtime to open Characters, and that runtime is not on this Windows yet. Install it once; your Characters and configs do not change."
+Actions: "Install WebView2 Runtime" and "Close Lobby". While installing: the calm label "Installing WebView2 Runtime…" with no large spinner, buttons disabled with a readable reason. On failure: back to the same view, one readable cause line plus "Try again" and "Close Lobby". With no connection for the bootstrapper: "No connection to download the runtime. Connect to the internet, then try again." — the downloadBootstrapper/offlineInstaller mechanism stays with Zen.
