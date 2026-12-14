@@ -1,0 +1,49 @@
+/* Lobby — tokens.css (single source of truth)
+   Design system v7.0.0 · 2026-12-13 · Lux
+   Values extracted verbatim from the Feunix-approved, frozen
+   Lobby · Clean Test v31 surface
+   (~/workspace/ts-spaces/lobby-clean/index.html, 150,547 B,
+   SHA256 19e6699048fbc6de4b4a92404528558b3ec33789acff4e36176b9a87c3ff447a).
+   Production geometry tokens at the end are the Lux+Zen joint lock
+   (Direct Character Mail thread 4b6df5c0-7c36-4ce4-a89e-ca7f27295dcd,
+   resolved 2026-12-13): all sizes are logical px, host Per-Monitor V2,
+   +/-1 physical px tolerance at 125% scaling, edge-snapped.
+   Change a value here and in DESIGN.md in the same session, or not at all. */
+
+:root{
+    --font:"Plus Jakarta Sans","Segoe UI",system-ui,-apple-system,sans-serif;
+    --mono:"IBM Plex Mono","Cascadia Mono",Consolas,ui-monospace,monospace;
+    --release:cubic-bezier(.22,1,.36,1);
+    --chassis:#16130F; --canvas:#171410;
+    --grain:url("data:image/png;base64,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");
+    --surface:#1B1813; --surface2:#211E19;
+    --lift:#25201A;
+    --line:#2A251F; --line2:#322C24;
+    --ink1:#D8C8B6; --ink2:#C4AF97; --ink3:#B39E88; --ink4:#94816C;
+    --accent:#C6A88E; --accent-ink:#16130F;
+    --emerald:#4E9476; --crimson:#D48A8F;
+    --shadow-raised:inset 0 1px 0 rgba(228,216,202,.05),0 1px 2px rgba(4,3,2,.28);
+    --shadow-raised-hover:inset 0 1px 0 rgba(228,216,202,.05),0 1px 2px rgba(4,3,2,.30),0 3px 8px rgba(4,3,2,.18);
+    --shadow-well:inset 0 1px 2px rgba(4,3,2,.60),inset 0 2px 5px rgba(4,3,2,.28),0 1px 0 var(--rim-soft);
+    --hover:#1F1B16;
+    --stone-active:#201C17;--stone-slab:#191512;--tile-active:#28241E;--moat:#090806;
+    --plum-ink:#DFC8C9;--plum-dim:#B49799;--plum-diamond:#C87D82;--champagne:#E4D8CA;
+    --icon:#96836E;--thumb:#3B342B;--thumb-hover:#564C3F;
+    --rim-soft:rgba(216,200,182,.04);--rim-med:rgba(216,200,182,.075);--rim-strong:rgba(216,200,182,.11);
+    --r-sm:4px;--r-md:6px;
+    --dur-fast:.12s;--dur-med:.15s;--dur-slow:.18s;--ease-out:cubic-bezier(.22,1,.36,1);--ease-io:cubic-bezier(.4,0,.2,1);
+    --shadow-menu:inset 0 1px 0 var(--rim-med),inset 1px 0 0 var(--rim-soft),0 2px 4px rgba(4,3,2,.75),0 10px 28px -6px rgba(4,3,2,.72);
+    --shadow-frame:inset 0 1px 0 var(--rim-strong),inset 1px 0 0 var(--rim-soft),0 1px 2px rgba(4,3,2,.85),0 4px 14px -4px rgba(4,3,2,.65);
+    
+    /* ---- production geometry (logical px; Zen QA 100%/125%) ---- */
+    --sidebar-w:272px;            /* fixed rail, no collapse */
+    --infobar-h:32px;             /* always reserved; WebView2 bounds never change */
+    --paperb-cutout-r:11px;       /* concentric cutout radius */
+    --moat-w:5px;                 /* Layer 0 moat, all sides */
+    --paperb-r:6px;               /* Paper B radius; exactly one interior layer */
+    --hwnd-frame-inset:5px;       /* WebView2 HWND inset inside Paper B frame;
+                                     never rounded-clipped. Initial value = moat;
+                                     final value locked by Zen airspace QA 100%/125% */
+    --char-row-h:52px;            /* Character row (246x52px at 272px rail) */
+    --content-max-w:800px;        /* inner chrome-view column */
+  }

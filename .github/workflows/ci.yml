@@ -1,0 +1,105 @@
+name: ci
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "crates/**"
+      - "src-tauri/**"
+      - "netd/**"
+      - "ui/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/ci.yml"
+permissions:
+  contents: read
+jobs:
+  ubuntu:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: clippy
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: "1.25"
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 11.29.1
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: ui/pnpm-lock.yaml
+      - name: lobby-core tests + clippy
+        run: |
+          cargo test -p lobby-core
+          cargo clippy -p lobby-core --all-targets -- -D warnings
+      - name: netd vet + test
+        working-directory: netd
+        run: |
+          go vet ./...
+          go test ./...
+      - name: ui frozen install, biome, typecheck, build
+        working-directory: ui
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm exec biome ci .
+          pnpm run build
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: clippy
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 11.29.1
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: ui/pnpm-lock.yaml
+      - name: ui frozen install + build
+        working-directory: ui
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run build
+      - name: clippy (all targets)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: build NSIS (WebView2 downloadBootstrapper)
+        shell: pwsh
+        run: |
+          cargo install tauri-cli --version "^2" --locked
+          cargo tauri build --bundles nsis
+      - name: runtime smoke (cast evidence)
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem -Recurse target/release -Filter "lobby.exe" | Select-Object -First 1
+          $p = Start-Process $exe.FullName -PassThru -RedirectStandardError lobby-stderr.log
+          Start-Sleep -Seconds 20
+          if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force }
+          Get-Content lobby-stderr.log
+          if (-not (Select-String -Path lobby-stderr.log -Pattern "cast ICoreWebView2_3 ok")) { throw "ICoreWebView2_3 cast not evidenced" }
+          if (-not (Select-String -Path lobby-stderr.log -Pattern "cast ICoreWebView2_19 ok")) { throw "ICoreWebView2_19 cast not evidenced" }
+      - name: shell screenshots 100% and 125% (Edge headless, built UI)
+        shell: pwsh
+        run: |
+          $edge = "C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
+          $url = "file:///$((Resolve-Path ui/dist/index.html).Path -replace '\\','/')"
+          & $edge --headless --disable-gpu --hide-scrollbars --window-size=1280,800 --force-device-scale-factor=1 --screenshot=shell-100.png $url
+          & $edge --headless --disable-gpu --hide-scrollbars --window-size=1280,800 --force-device-scale-factor=1.25 --screenshot=shell-125.png $url
+          Get-ChildItem shell-*.png | Format-Table Name, Length
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: lobby-pr1-nsis
+          path: target/release/bundle/nsis/*.exe
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: lobby-pr1-screenshots
+          path: shell-*.png
+          if-no-files-found: warn

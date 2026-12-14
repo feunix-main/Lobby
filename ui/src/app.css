@@ -1,0 +1,118 @@
+@import "tailwindcss";
+@import "./tokens.css";
+
+/* Tailwind v4 theme aliases only: every value resolves to tokens.css,
+   the single source of truth. No duplicated literal values here. */
+@theme inline {
+  --color-chassis: var(--chassis);
+  --color-canvas: var(--canvas);
+  --color-surface: var(--surface);
+  --color-stone-slab: var(--stone-slab);
+  --color-moat: var(--moat);
+  --color-accent: var(--accent);
+  --color-accent-ink: var(--accent-ink);
+  --color-ink1: var(--ink1);
+  --color-ink2: var(--ink2);
+  --color-ink3: var(--ink3);
+  --color-ink4: var(--ink4);
+  --color-line: var(--line);
+  --color-line2: var(--line2);
+  --color-hover: var(--hover);
+  --color-emerald: var(--emerald);
+  --color-crimson: var(--crimson);
+  --color-thumb: var(--thumb);
+  --color-thumb-hover: var(--thumb-hover);
+  --font-sans: var(--font);
+  --font-mono: var(--mono);
+}
+
+/* Local subset fonts only; no runtime Google Fonts fetch.
+   Weights locked: Plus Jakarta Sans 400/500/600, IBM Plex Mono 400,
+   no italics, no synthetic bold/italic (DESIGN.md v7.0.1). */
+@font-face {
+  font-family: "Plus Jakarta Sans";
+  src: url("./assets/fonts/plus-jakarta-sans-latin.woff2") format("woff2");
+  font-weight: 400 600;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "IBM Plex Mono";
+  src: url("./assets/fonts/ibm-plex-mono-latin.woff2") format("woff2");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  background: var(--chassis);
+  color: var(--ink1);
+  font-family: var(--font);
+  font-size: 13.5px;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+  font-synthesis: none;
+  overflow: hidden;
+  user-select: none;
+}
+
+::selection {
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+
+:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: 1px;
+}
+
+/* Native chrome scrollbar (DESIGN.md v7.0.1 section 5):
+   track 9px Paper B / 8px sidebar, thumb visual 4px radius 2px,
+   inset right 5px Paper B (4px sidebar), clearance 8px top/bottom.
+   Never scrollbar-width: thin (it disables ::-webkit-scrollbar
+   styling in Chromium 121+). */
+.scroll-paper::-webkit-scrollbar {
+  width: 9px;
+}
+.scroll-sidebar::-webkit-scrollbar {
+  width: 8px;
+}
+.scroll-paper::-webkit-scrollbar-track,
+.scroll-sidebar::-webkit-scrollbar-track {
+  background: transparent;
+}
+.scroll-paper::-webkit-scrollbar-thumb {
+  background: var(--thumb);
+  border-radius: 2px;
+  border-right: 5px solid transparent;
+  border-top: 8px solid transparent;
+  border-bottom: 8px solid transparent;
+  background-clip: padding-box;
+}
+.scroll-sidebar::-webkit-scrollbar-thumb {
+  background: var(--thumb);
+  border-radius: 2px;
+  border-right: 4px solid transparent;
+  border-top: 8px solid transparent;
+  border-bottom: 8px solid transparent;
+  background-clip: padding-box;
+}
+.scroll-paper::-webkit-scrollbar-thumb:hover,
+.scroll-sidebar::-webkit-scrollbar-thumb:hover {
+  background: var(--thumb-hover);
+  background-clip: padding-box;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    transition: none;
+    animation: none;
+  }
+}
