@@ -265,12 +265,18 @@ const CharacterRow = memo(function CharacterRow({
             />
             <span className="truncate">{name}</span>
           </span>
-          <span className="block truncate pl-[11px] text-[10px] tracking-[-0.01em] text-ink4">
+          {/* Meta is the second line: it runs under the RAM readout
+              (which sits on the name line) so the full two-axis
+              label reads without truncation for every tier. */}
+          <span
+            className="block truncate pl-[11px] text-[10px] tracking-[-0.01em] text-ink4"
+            style={{ width: "calc(100% + 32px)" }}
+          >
             {meta}
           </span>
         </span>
       </button>
-      <span className="relative flex w-[68px] shrink-0 items-center justify-end pr-2">
+      <span className="relative flex w-[60px] shrink-0 items-center justify-end pr-2">
         <span className="ram font-mono text-[11px] text-ink3">
           {formatRam(ram_bytes)}
         </span>
