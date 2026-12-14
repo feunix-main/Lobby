@@ -73,8 +73,7 @@ jobs:
       - name: build NSIS (WebView2 downloadBootstrapper)
         shell: pwsh
         run: |
-          cargo install tauri-cli --version "^2" --locked
-          cargo tauri build --bundles nsis
+          pnpm --dir ui dlx @tauri-apps/cli@2 build --bundles nsis
       - name: runtime smoke (cast evidence)
         shell: pwsh
         run: |
