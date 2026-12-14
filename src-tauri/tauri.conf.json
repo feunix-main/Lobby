@@ -33,7 +33,10 @@
       "webviewInstallMode": {
         "type": "downloadBootstrapper"
       }
-    }
+    },
+    "externalBin": [
+      "binaries/lobby-netd"
+    ]
   },
   "plugins": {
     "updater": {

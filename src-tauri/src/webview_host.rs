@@ -25,26 +25,51 @@ pub fn has_account_webview(app: &AppHandle, id: &str) -> bool {
 /// Create a character child webview inside the airspace rect.
 /// Called from async commands so the Windows STA UI thread is never
 /// blocked during environment creation.
+/// Per-account loopback proxy endpoint (pinned port + 256-bit
+/// token). Every account webview always points at its endpoint,
+/// even while routing is closed or netd is down: connection
+/// refused at the pinned port is fail-closed, never direct.
+#[derive(Clone)]
+pub struct ProxyEndpoint {
+    pub port: u16,
+    pub token: String,
+}
+
 pub fn create_account_webview(
     window: &Window,
     id: &str,
     data_directory: std::path::PathBuf,
     rect: Rect,
+    proxy: &ProxyEndpoint,
 ) -> tauri::Result<()> {
+    // additional_browser_args takes &'static str; the per-account
+    // proxy argument is leaked once per webview creation (bounded,
+    // one small string per Discard/recreate cycle).
+    let args: &'static str = Box::leak(
+        format!(
+            "--disable-quic --force-webrtc-ip-handling-policy=disable_non_proxied_udp \
+             --proxy-server=http://127.0.0.1:{}",
+            proxy.port
+        )
+        .into_boxed_str(),
+    );
     let builder = WebviewBuilder::new(
         account_label(id),
         WebviewUrl::External("about:blank".parse().expect("static url")),
     )
     .data_directory(data_directory)
-    .additional_browser_args(
-        "--disable-quic --force-webrtc-ip-handling-policy=disable_non_proxied_udp",
-    );
+    .proxy_url(
+        format!("http://127.0.0.1:{}", proxy.port)
+            .parse()
+            .expect("static proxy url shape"),
+    )
+    .additional_browser_args(args);
     let webview = window.add_child(
         builder,
         LogicalPosition::new(rect.x, rect.y),
         LogicalSize::new(rect.width, rect.height),
     )?;
-    install_com_hooks(&webview);
+    install_com_hooks(&webview, proxy);
     Ok(())
 }
 
@@ -90,13 +115,14 @@ pub fn apply_tier(
     data_directory: std::path::PathBuf,
     rect: Rect,
     chrome_visible: bool,
+    proxy: &ProxyEndpoint,
 ) -> tauri::Result<()> {
     match tier {
         Tier::Discarded => close_account_webview(app, id),
         Tier::Active | Tier::Warm | Tier::Suspended => {
             if !has_account_webview(app, id) {
                 let window = app.get_window("main").ok_or(tauri::Error::WindowNotFound)?;
-                create_account_webview(&window, id, data_directory, rect)?;
+                create_account_webview(&window, id, data_directory, rect, proxy)?;
             }
             set_account_bounds(app, id, rect)?;
             match tier {
@@ -149,7 +175,7 @@ fn try_suspend(_app: &AppHandle, _id: &str) {}
 fn resume(_app: &AppHandle, _id: &str) {}
 
 #[cfg(not(windows))]
-fn install_com_hooks(_webview: &tauri::Webview) {}
+fn install_com_hooks(_webview: &tauri::Webview, _proxy: &ProxyEndpoint) {}
 
 #[cfg(windows)]
 fn with_core<F>(app: &AppHandle, id: &str, f: F)
@@ -218,9 +244,18 @@ fn resume(app: &AppHandle, id: &str) {
 }
 
 #[cfg(windows)]
-fn install_com_hooks(webview: &tauri::Webview) {
+fn install_com_hooks(webview: &tauri::Webview, proxy: &ProxyEndpoint) {
     use webview2_com::Microsoft::Web::WebView2::Win32::*;
     use windows::core::Interface;
+
+    // The token is answered only for this account's exact loopback
+    // endpoint URI (strict whitelist of the two canonical forms, no
+    // prefix, suffix, or host matching),
+    // so a website 401 can never receive it. Background WebView2
+    // service CONNECTs never raise this event (Spike 01): they reach
+    // netd unauthenticated and fail closed at 407.
+    let endpoint = format!("http://127.0.0.1:{}", proxy.port);
+    let token = proxy.token.clone();
 
     let _ = webview.with_webview(move |platform| unsafe {
         let controller = platform.controller();
@@ -244,8 +279,32 @@ fn install_com_hooks(webview: &tauri::Webview) {
             }
             Err(e) => eprintln!("lobby: cast ICoreWebView2_19 FAILED: {e}"),
         }
+        let auth_handler = webview2_com::BasicAuthenticationRequestedEventHandler::create(
+            Box::new(move |_sender, args| {
+                let args = args.expect("args");
+                let mut uri = windows::core::PWSTR::null();
+                args.Uri(&mut uri)?;
+                let uri = uri.to_string().unwrap_or_default();
+                if uri == endpoint || uri == format!("{endpoint}/") {
+                    let response = args.Response()?;
+                    response.SetUserName(&windows::core::HSTRING::from("lobby"))?;
+                    response.SetPassword(&windows::core::HSTRING::from(token.as_str()))?;
+                } else {
+                    args.SetCancel(true)?;
+                }
+                Ok(())
+            }),
+        );
+        let mut auth_cookie = 0i64;
+        match core.cast::<ICoreWebView2_10>() {
+            Ok(v10) => {
+                let r = v10.add_BasicAuthenticationRequested(&auth_handler, &mut auth_cookie);
+                eprintln!("lobby: add_BasicAuthenticationRequested -> {r:?}");
+            }
+            Err(e) => eprintln!("lobby: cast ICoreWebView2_10 FAILED: {e}"),
+        }
         // NewWindowRequested: always handled in-account, never the
-        // system browser without an explicit user gesture (PR4).
+        // system browser without an explicit user gesture.
         let nw_handler =
             webview2_com::NewWindowRequestedEventHandler::create(Box::new(|_sender, args| {
                 let args = args.expect("args");

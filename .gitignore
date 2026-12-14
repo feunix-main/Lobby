@@ -2,3 +2,6 @@ target/
 node_modules/
 ui/dist/
 *.log
+
+# Built sidecar (CI builds netd into src-tauri/binaries/)
+src-tauri/binaries/

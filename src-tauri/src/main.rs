@@ -1,4 +1,5 @@
-//! Lobby shell host (PR1 shell/airspace, PR2 roster + tier/RAM).
+//! Lobby shell host (PR1 shell/airspace, PR2 roster + tier/RAM,
+//! PR3 chrome views, PR4 routing via lobby-netd).
 //! Clean-room, MIT. Console subsystem kept in debug so CI captures
 //! cast evidence; release builds use the Windows subsystem.
 //!
@@ -6,10 +7,11 @@
 //! Tauri webview / WebView2 COM type is confined to webview_host.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod netd;
 mod webview_host;
 
 use lobby_core::{airspace_rect, clamp_to_work_area, snap_logical, Rect, Roster, Tier, Transition};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tauri::{Emitter, LogicalPosition, LogicalSize, Manager};
 
 /// Telemetry poll interval; RAM readout refresh (DESIGN.md section 6).
@@ -19,7 +21,17 @@ const TELEMETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5
 struct Character {
     id: String,
     name: String,
+    /// Pinned loopback proxy port (outside the ephemeral range),
+    /// allocated once and persisted so the endpoint is stable
+    /// across restarts. 0 in pre-PR4 roster files: allocated on load.
+    #[serde(default)]
+    port: u16,
 }
+
+/// First pinned account port; allocation scans upward, always below
+/// the Windows ephemeral range (49152-65535).
+const PORT_BASE: u16 = 23100;
+const PORT_MAX: u16 = 49151;
 
 #[derive(serde::Serialize, Clone)]
 struct CharacterDto {
@@ -27,10 +39,13 @@ struct CharacterDto {
     name: String,
     tier: &'static str,
     ram_bytes: Option<u64>,
-    /// Latency is only ever set for an active tunnel (PR4 routing);
-    /// until then it stays null and the UI shows Standby. No fake
-    /// numbers.
+    /// Latency is only ever set for an active tunnel; otherwise it
+    /// stays null. No fake numbers.
     latency_ms: Option<u32>,
+    /// Routing axis, never conflated with tier: standby (closed,
+    /// zero traffic), connecting, active (tunnel handshaked),
+    /// direct (explicit user choice), fail_closed (blocked).
+    routing: String,
 }
 
 #[derive(serde::Serialize, Clone)]
@@ -53,6 +68,28 @@ struct HostState {
     airspace: Option<Rect>,
     chrome_visible: bool,
     ram: std::collections::HashMap<String, u64>,
+    /// Per-account 256-bit proxy tokens, host memory only.
+    tokens: std::collections::HashMap<String, String>,
+    /// Stored route intent per account, re-applied after a netd
+    /// restart and on explicit user retry. Memory only: route
+    /// credentials are never persisted outside the vault (later PR).
+    routes: std::collections::HashMap<String, netd::RouteConfig>,
+    /// Last known routing state per account from netd status.
+    routing: std::collections::HashMap<String, (String, Option<u32>)>,
+    netd: Option<Arc<netd::NetdClient>>,
+}
+
+impl HostState {
+    fn proxy_endpoint(&self, id: &str) -> webview_host::ProxyEndpoint {
+        let port = self
+            .characters
+            .iter()
+            .find(|c| c.id == id)
+            .map(|c| c.port)
+            .unwrap_or(PORT_BASE);
+        let token = self.tokens.get(id).cloned().unwrap_or_default();
+        webview_host::ProxyEndpoint { port, token }
+    }
 }
 
 impl HostState {
@@ -70,7 +107,12 @@ impl HostState {
                         .unwrap_or(Tier::Discarded)
                         .label(),
                     ram_bytes: self.ram.get(&c.id).copied(),
-                    latency_ms: None,
+                    latency_ms: self.routing.get(&c.id).and_then(|(_, ms)| *ms),
+                    routing: self
+                        .routing
+                        .get(&c.id)
+                        .map(|(state, _)| state.clone())
+                        .unwrap_or_else(|| "standby".to_string()),
                 })
                 .collect(),
             notices,
@@ -164,6 +206,7 @@ fn apply_transitions(
             data_directory(app, &t.id)?,
             rect,
             state.chrome_visible,
+            &state.proxy_endpoint(&t.id),
         )
         .map_err(|e| e.to_string())?;
         if t.demoted_by_cap {
@@ -180,6 +223,55 @@ fn lock<'a>(
     host: &'a tauri::State<'_, Host>,
 ) -> Result<std::sync::MutexGuard<'a, HostState>, String> {
     host.0.lock().map_err(|_| "host state poisoned".to_string())
+}
+
+/// Lowest pinned port not used by another character.
+fn allocate_port(characters: &[Character]) -> u16 {
+    let used: std::collections::HashSet<u16> = characters.iter().map(|c| c.port).collect();
+    (PORT_BASE..=PORT_MAX)
+        .find(|port| !used.contains(port))
+        .unwrap_or(PORT_BASE)
+}
+
+/// Open every account on netd (same pinned port + token) and
+/// re-apply stored route intent. Used at startup and after a netd
+/// restart; `retry_ms` covers Windows TIME_WAIT drain on the pinned
+/// port after a crash. Returns per-account routing states; accounts
+/// that fail to open read fail_closed, never direct.
+fn sync_netd(
+    client: &netd::NetdClient,
+    characters: &[Character],
+    tokens: &std::collections::HashMap<String, String>,
+    routes: &std::collections::HashMap<String, netd::RouteConfig>,
+    retry_ms: u32,
+) -> std::collections::HashMap<String, (String, Option<u32>)> {
+    let mut routing = std::collections::HashMap::new();
+    for c in characters {
+        let token = tokens.get(&c.id).cloned().unwrap_or_default();
+        let opened = client.open_account(&c.id, c.port, &token, retry_ms);
+        match opened {
+            Ok(()) => {
+                let route = routes
+                    .get(&c.id)
+                    .cloned()
+                    .unwrap_or_else(netd::RouteConfig::closed);
+                match client.set_route(&c.id, &route) {
+                    Ok(state) => {
+                        routing.insert(c.id.clone(), (state, None));
+                    }
+                    Err(e) => {
+                        eprintln!("lobby: set_route {} failed: {e}", c.id);
+                        routing.insert(c.id.clone(), ("fail_closed".to_string(), None));
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("lobby: open_account {} failed: {e}", c.id);
+                routing.insert(c.id.clone(), ("fail_closed".to_string(), None));
+            }
+        }
+    }
+    routing
 }
 
 #[tauri::command]
@@ -206,10 +298,27 @@ async fn add_character(
         .roster
         .add(&id)
         .map_err(|e| format!("add failed: {e:?}"))?;
+    let port = allocate_port(&state.characters);
     state.characters.push(Character {
         id: id.clone(),
         name,
+        port,
     });
+    state.tokens.insert(id.clone(), netd::generate_token());
+    state.routes.insert(id.clone(), netd::RouteConfig::closed());
+    state
+        .routing
+        .insert(id.clone(), ("standby".to_string(), None));
+    if let Some(client) = state.netd.clone() {
+        let token = state.tokens.get(&id).cloned().unwrap_or_default();
+        // New account starts closed (standby, zero traffic) until a
+        // route is explicitly assigned.
+        if client.open_account(&id, port, &token, 0).is_err() {
+            state
+                .routing
+                .insert(id.clone(), ("fail_closed".to_string(), None));
+        }
+    }
     let transitions = state
         .roster
         .select(&id, now_ms())
@@ -268,9 +377,66 @@ async fn remove_character(
         .map_err(|e| format!("remove failed: {e:?}"))?;
     state.characters.retain(|c| c.id != id);
     state.ram.remove(&id);
+    state.tokens.remove(&id);
+    state.routes.remove(&id);
+    state.routing.remove(&id);
+    if let Some(client) = state.netd.clone() {
+        client.close_account(&id);
+    }
     let notices = apply_transitions(&app, &state, &transitions)?;
     persist(&app, &state);
     Ok(state.dto(notices))
+}
+
+/// Assign an upstream route to a character (hot-swap behind the
+/// stable endpoint). Route intent is stored in host memory so a
+/// netd restart or an explicit retry re-applies it. A Proton route
+/// that loses the single slot reads standby, never direct.
+#[tauri::command]
+async fn set_route(
+    host: tauri::State<'_, Host>,
+    id: String,
+    route: netd::RouteConfig,
+) -> Result<RosterDto, String> {
+    let (client, notices) = {
+        let mut state = lock(&host)?;
+        if !state.characters.iter().any(|c| c.id == id) {
+            return Err(format!("unknown character {id}"));
+        }
+        state.routes.insert(id.clone(), route.clone());
+        (state.netd.clone(), Vec::new())
+    };
+    let Some(client) = client else {
+        let mut state = lock(&host)?;
+        state
+            .routing
+            .insert(id.clone(), ("fail_closed".to_string(), None));
+        return Ok(state.dto(notices));
+    };
+    match client.set_route(&id, &route) {
+        Ok(route_state) => {
+            let mut state = lock(&host)?;
+            state.routing.insert(id, (route_state, None));
+            Ok(state.dto(notices))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Explicit user retry from the fail-closed info-bar alert: the
+/// only path that re-installs a route after a drop. There is no
+/// silent auto-reconnect.
+#[tauri::command]
+async fn retry_route(host: tauri::State<'_, Host>, id: String) -> Result<RosterDto, String> {
+    let route = {
+        let state = lock(&host)?;
+        state
+            .routes
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(netd::RouteConfig::closed)
+    };
+    set_route(host, id, route).await
 }
 
 #[derive(serde::Deserialize)]
@@ -327,6 +493,7 @@ async fn set_airspace(
                 data_directory(&app, &id)?,
                 snapped,
                 state.chrome_visible,
+                &state.proxy_endpoint(&id),
             )
             .map_err(|e| e.to_string())?;
         }
@@ -405,6 +572,7 @@ fn spawn_telemetry(app: tauri::AppHandle) {
                 let _ = app.emit("roster", state.dto(notices));
             }
         }
+        poll_netd(&app);
         let usage = webview_host::private_usage(&app, &ids);
         if let Ok(mut state) = host.0.lock() {
             for id in &ids {
@@ -421,6 +589,67 @@ fn spawn_telemetry(app: tauri::AppHandle) {
             let _ = app.emit("telemetry", TelemetryDto { readings });
         };
     });
+}
+
+/// Poll netd routing status; on daemon death, respawn it and
+/// re-open every account on the same pinned port with the same
+/// token, re-applying stored routes. While netd is down every
+/// account reads fail_closed (webviews keep pointing at the dead
+/// pinned endpoint, so traffic is blocked, never direct). A route
+/// that had dropped stays fail_closed in netd until the user
+/// retries; a daemon restart re-applies route intent because the
+/// endpoint identity (port + token) is unchanged.
+fn poll_netd(app: &tauri::AppHandle) {
+    let host = app.state::<Host>();
+    let client = {
+        let Ok(state) = host.0.lock() else { return };
+        state.netd.clone()
+    };
+    let healthy = client.as_ref().is_some_and(|c| c.is_alive());
+    if healthy {
+        let client = client.expect("healthy client");
+        match client.status() {
+            Ok(accounts) => {
+                if let Ok(mut state) = host.0.lock() {
+                    for a in accounts {
+                        state.routing.insert(a.id, (a.state, a.latency_ms));
+                    }
+                }
+                return;
+            }
+            Err(e) => eprintln!("lobby: netd status failed, restarting: {e}"),
+        }
+    }
+    // Mark fail-closed first, then attempt one respawn per poll.
+    let (characters, tokens, routes) = {
+        let Ok(mut state) = host.0.lock() else { return };
+        let ids: Vec<String> = state.characters.iter().map(|c| c.id.clone()).collect();
+        for id in ids {
+            state.routing.insert(id, ("fail_closed".to_string(), None));
+        }
+        (
+            state.characters.clone(),
+            state.tokens.clone(),
+            state.routes.clone(),
+        )
+    };
+    match netd::NetdClient::spawn() {
+        Ok(client) => {
+            let routing = sync_netd(&client, &characters, &tokens, &routes, 30_000);
+            if let Ok(mut state) = host.0.lock() {
+                state.netd = Some(client);
+                state.routing = routing;
+                let _ = app.emit("roster", state.dto(Vec::new()));
+            }
+        }
+        Err(e) => {
+            eprintln!("lobby: netd respawn failed: {e}");
+            if let Ok(mut state) = host.0.lock() {
+                state.netd = None;
+                let _ = app.emit("roster", state.dto(Vec::new()));
+            }
+        }
+    }
 }
 
 fn main() {
@@ -441,6 +670,7 @@ fn main() {
                 characters.push(Character {
                     id: "c-1".to_string(),
                     name: "New character".to_string(),
+                    port: PORT_BASE,
                 });
             }
             let mut roster = Roster::new();
@@ -454,6 +684,38 @@ fn main() {
             if let Some(first) = characters.first() {
                 let _ = roster.select(&first.id, now_ms());
             }
+            // Allocate pinned ports for pre-PR4 roster entries.
+            for i in 0..characters.len() {
+                if characters[i].port < PORT_BASE || characters[i].port > PORT_MAX {
+                    characters[i].port = allocate_port(&characters);
+                }
+            }
+            let tokens: std::collections::HashMap<String, String> = characters
+                .iter()
+                .map(|c| (c.id.clone(), netd::generate_token()))
+                .collect();
+            let routes: std::collections::HashMap<String, netd::RouteConfig> = characters
+                .iter()
+                .map(|c| (c.id.clone(), netd::RouteConfig::closed()))
+                .collect();
+            // Spawn netd and open accounts closed (standby). If the
+            // sidecar is missing or an open fails, accounts read
+            // fail_closed: webviews still point at the pinned port,
+            // so traffic is blocked rather than direct.
+            let (netd_client, routing) = match netd::NetdClient::spawn() {
+                Ok(client) => {
+                    let routing = sync_netd(&client, &characters, &tokens, &routes, 0);
+                    (Some(client), routing)
+                }
+                Err(e) => {
+                    eprintln!("lobby: netd spawn failed: {e}");
+                    let routing = characters
+                        .iter()
+                        .map(|c| (c.id.clone(), ("fail_closed".to_string(), None)))
+                        .collect();
+                    (None, routing)
+                }
+            };
             let state = HostState {
                 roster,
                 characters,
@@ -461,6 +723,10 @@ fn main() {
                 airspace: None,
                 chrome_visible: false,
                 ram: std::collections::HashMap::new(),
+                tokens,
+                routes,
+                routing,
+                netd: netd_client,
             };
             persist(&handle, &state);
             app.manage(Host(Mutex::new(state)));
@@ -483,7 +749,9 @@ fn main() {
             add_character,
             select_character,
             set_character_tier,
-            remove_character
+            remove_character,
+            set_route,
+            retry_route
         ])
         .run(tauri::generate_context!())
         .expect("error while running Lobby");
