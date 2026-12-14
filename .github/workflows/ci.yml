@@ -90,11 +90,18 @@ jobs:
         run: |
           $edge = @("C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe", "C:\Program Files\Microsoft\Edge\Application\msedge.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
           if (-not $edge) { throw "msedge.exe not found" }
-          $url = "file:///$((Resolve-Path ui/dist/index.html).Path -replace '\\','/')"
-          foreach ($shot in @(@("shell-100.png", "1"), @("shell-125.png", "1.25"))) {
-            $args = @("--headless=new", "--disable-gpu", "--hide-scrollbars", "--window-size=1280,800", "--force-device-scale-factor=$($shot[1])", "--screenshot=$($shot[0])", $url)
-            Start-Process $edge -ArgumentList $args -Wait -NoNewWindow
-            if (-not (Test-Path $shot[0])) { throw "screenshot $($shot[0]) was not produced" }
+          $server = Start-Process python -ArgumentList "-m","http.server","4173","--directory","ui/dist" -PassThru -WindowStyle Hidden
+          Start-Sleep -Seconds 3
+          try {
+            foreach ($shot in @(@("shell-100.png", "1"), @("shell-125.png", "1.25"))) {
+              $profile = Join-Path $env:RUNNER_TEMP "edge-profile-$($shot[1])"
+              $args = @("--headless", "--disable-gpu", "--no-first-run", "--hide-scrollbars", "--user-data-dir=$profile", "--window-size=1280,800", "--force-device-scale-factor=$($shot[1])", "--virtual-time-budget=5000", "--screenshot=$($shot[0])", "http://127.0.0.1:4173/")
+              $proc = Start-Process $edge -ArgumentList $args -Wait -NoNewWindow -PassThru -RedirectStandardError "edge-$($shot[1]).log"
+              Get-Content "edge-$($shot[1]).log" -ErrorAction SilentlyContinue
+              if (-not (Test-Path $shot[0])) { throw "screenshot $($shot[0]) was not produced (edge exit $($proc.ExitCode))" }
+            }
+          } finally {
+            Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
           }
           Get-ChildItem shell-*.png | Format-Table Name, Length
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
