@@ -264,7 +264,7 @@ const CharacterRow = memo(function CharacterRow({
             />
             <span className="truncate">{name}</span>
           </span>
-          <span className="block truncate pl-[11px] text-[11px] text-ink4">
+          <span className="block truncate pl-[11px] text-[10px] tracking-[-0.01em] text-ink4">
             {meta}
           </span>
         </span>
