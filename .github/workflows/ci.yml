@@ -88,10 +88,14 @@ jobs:
       - name: shell screenshots 100% and 125% (Edge headless, built UI)
         shell: pwsh
         run: |
-          $edge = "C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
+          $edge = @("C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe", "C:\Program Files\Microsoft\Edge\Application\msedge.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $edge) { throw "msedge.exe not found" }
           $url = "file:///$((Resolve-Path ui/dist/index.html).Path -replace '\\','/')"
-          & $edge --headless --disable-gpu --hide-scrollbars --window-size=1280,800 --force-device-scale-factor=1 --screenshot=shell-100.png $url
-          & $edge --headless --disable-gpu --hide-scrollbars --window-size=1280,800 --force-device-scale-factor=1.25 --screenshot=shell-125.png $url
+          foreach ($shot in @(@("shell-100.png", "1"), @("shell-125.png", "1.25"))) {
+            $args = @("--headless=new", "--disable-gpu", "--hide-scrollbars", "--window-size=1280,800", "--force-device-scale-factor=$($shot[1])", "--screenshot=$($shot[0])", $url)
+            Start-Process $edge -ArgumentList $args -Wait -NoNewWindow
+            if (-not (Test-Path $shot[0])) { throw "screenshot $($shot[0]) was not produced" }
+          }
           Get-ChildItem shell-*.png | Format-Table Name, Length
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
