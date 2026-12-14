@@ -1,9 +1,18 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { Toaster } from "sonner";
+import {
+  type ChromeView,
+  type Confirmation,
+  ConfirmationView,
+  LogsView,
+  PoolsView,
+  SettingsView,
+} from "./chrome";
 
 /**
- * PR2 roster + tier/RAM in-place, on the PR1 shell: fixed 272px
+ * PR3 chrome views on the PR2 roster and PR1 shell: fixed 272px
  * sidebar, v31 concentric cutout/moat, Paper B frame, permanent
  * 32px info-bar reserve strip, square HWND airspace inset.
  * Rows mount once and update in place (memoized, stable keys,
@@ -198,10 +207,12 @@ const CharacterRow = memo(function CharacterRow({
   onAction,
 }: RowProps) {
   const { id, name, tier, ram_bytes, latency_ms } = character;
-  const meta =
-    tier === "Active"
-      ? `Active · ${latency_ms === null ? "Standby" : `${latency_ms} ms`}`
-      : tier;
+  // Two axes, never conflated (PR2 P2 note): memory tier first,
+  // Proton routing status second. Standby means zero traffic and
+  // latency null until PR4 gives an active tunnel.
+  const meta = `Tier ${tier} · Proton ${
+    latency_ms === null ? "Standby" : `${latency_ms} ms`
+  }`;
   const diamond =
     tier === "Active"
       ? "bg-emerald border-emerald"
@@ -352,9 +363,20 @@ export function App() {
   const [characters, setCharacters] = useState<Character[]>(
     inTauri ? [] : PREVIEW_SEED,
   );
-  const [notice, setNotice] = useState<string | null>(null);
-  const [chromeView, setChromeView] = useState(false);
-  const [menu, setMenu] = useState<{ id: string; up: boolean } | null>(null);
+  const qa = new URLSearchParams(window.location.search).get("qa");
+  const [notice, setNotice] = useState<string | null>(
+    qa === "menu" || qa === "notice"
+      ? "Archive discarded to keep the 1 Active / 2 Warm limit"
+      : null,
+  );
+  const [view, setView] = useState<ChromeView | null>(
+    qa === "settings" || qa === "pools" || qa === "logs" ? qa : null,
+  );
+  const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
+  const chromeView = view !== null || confirmation !== null;
+  const [menu, setMenu] = useState<{ id: string; up: boolean } | null>(
+    qa === "menu" ? { id: "c-2", up: false } : null,
+  );
 
   const applySnapshot = useCallback((dto: RosterDto) => {
     setCharacters((prev) => mergeRows(prev, dto.characters));
@@ -424,9 +446,8 @@ export function App() {
     };
   }, [menu]);
 
-  const runAction = useCallback(
+  const runActionConfirmed = useCallback(
     (action: TierAction, id: string) => {
-      setMenu(null);
       if (!inTauri) {
         seqRef.current += 1;
         const seq = seqRef.current;
@@ -446,6 +467,27 @@ export function App() {
       void call.then(applySnapshot).catch(() => {});
     },
     [applySnapshot],
+  );
+
+  const runAction = useCallback(
+    (action: TierAction, id: string) => {
+      setMenu(null);
+      if (action === "remove") {
+        const target = characters.find((c) => c.id === id);
+        setConfirmation({
+          title: `Remove ${target?.name ?? "Character"}?`,
+          body: "The Character leaves the roster and its local session profile is deleted. This cannot be undone.",
+          confirmLabel: "Remove Character",
+          onConfirm: () => {
+            setConfirmation(null);
+            runActionConfirmed("remove", id);
+          },
+        });
+        return;
+      }
+      runActionConfirmed(action, id);
+    },
+    [characters, runActionConfirmed],
   );
 
   const onSelect = useCallback(
@@ -545,15 +587,57 @@ export function App() {
           </button>
         </div>
         <div className="hairline-tapered mx-3" aria-hidden="true" />
-        <div className="flex shrink-0 flex-col gap-1 p-3">
-          <button
-            type="button"
-            className="pressable border border-transparent px-3 py-2 text-left text-ink2 transition-colors duration-150 hover:bg-hover hover:text-ink1"
-            style={{ borderRadius: "var(--r-md)" }}
-            onClick={() => setChromeView((v) => !v)}
-          >
-            {chromeView ? "Back to account" : "Settings"}
-          </button>
+        <div className="relative flex shrink-0 flex-col gap-1 p-3">
+          {/* Toasts live inside the 272px sidebar, bottom-left,
+              one line, at most one action. */}
+          <Toaster
+            position="bottom-left"
+            visibleToasts={1}
+            toastOptions={{ className: "lobby-toast", duration: 4000 }}
+            style={
+              {
+                "--width": "248px",
+                left: "12px",
+                bottom: "12px",
+              } as React.CSSProperties
+            }
+          />
+          {(
+            [
+              ["settings", "Settings"],
+              ["pools", "Proxy Pools"],
+              ["logs", "Logs"],
+            ] as Array<[ChromeView, string]>
+          ).map(([target, label]) => (
+            <button
+              key={target}
+              type="button"
+              aria-current={view === target ? "page" : undefined}
+              className={`pressable border border-transparent px-3 py-2 text-left transition-colors duration-150 hover:bg-hover hover:text-ink1 ${
+                view === target ? "bg-hover text-ink1" : "text-ink2"
+              }`}
+              style={{ borderRadius: "var(--r-md)" }}
+              onClick={() => {
+                setConfirmation(null);
+                setView((v) => (v === target ? null : target));
+              }}
+            >
+              {label}
+            </button>
+          ))}
+          {chromeView ? (
+            <button
+              type="button"
+              className="pressable border border-transparent px-3 py-2 text-left text-ink2 transition-colors duration-150 hover:bg-hover hover:text-ink1"
+              style={{ borderRadius: "var(--r-md)" }}
+              onClick={() => {
+                setView(null);
+                setConfirmation(null);
+              }}
+            >
+              Back to account
+            </button>
+          ) : null}
           <p className="px-3 pt-1 font-mono text-[11px] text-ink4">
             {active ? 1 : 0}A / {warmCount}W
           </p>
@@ -618,13 +702,27 @@ export function App() {
             </div>
             {chromeView ? (
               <section className="scroll-paper mx-auto h-[calc(100%-var(--infobar-h))] max-w-[var(--content-max-w)] overflow-y-auto px-6 py-4">
-                <h1 className="heading-shadow text-[15px] font-semibold tracking-[-0.014em]">
-                  Settings
-                </h1>
-                <p className="pt-2 text-ink3">
-                  Full-area chrome view. The account webview is hidden, not
-                  resized.
-                </p>
+                {confirmation ? (
+                  <ConfirmationView
+                    confirmation={confirmation}
+                    onCancel={() => setConfirmation(null)}
+                  />
+                ) : view === "settings" ? (
+                  <SettingsView
+                    onConfirmVaultExport={() =>
+                      setConfirmation({
+                        title: "Export vault?",
+                        body: "An encrypted copy of the vault file is written where you choose. The current vault stays untouched.",
+                        confirmLabel: "Export vault",
+                        onConfirm: () => setConfirmation(null),
+                      })
+                    }
+                  />
+                ) : view === "pools" ? (
+                  <PoolsView />
+                ) : (
+                  <LogsView />
+                )}
               </section>
             ) : (
               /* Behind the account HWND in the host; visible only in
@@ -635,7 +733,7 @@ export function App() {
                 </p>
                 <p className="text-ink4">
                   {active
-                    ? `${active.tier} · ${active.latency_ms === null ? "Standby" : `${active.latency_ms} ms`}`
+                    ? `Tier ${active.tier} · Proton ${active.latency_ms === null ? "Standby" : `${active.latency_ms} ms`}`
                     : "Add a character to begin"}
                 </p>
               </section>
