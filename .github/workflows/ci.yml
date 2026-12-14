@@ -6,6 +6,9 @@ on:
   # PRs waiting for contexts that never report.
   pull_request:
   push:
+    # main only: branch pushes are already covered by the
+    # pull_request run, avoiding duplicate check runs per commit.
+    branches: ["main"]
     paths:
       - "crates/**"
       - "src-tauri/**"
