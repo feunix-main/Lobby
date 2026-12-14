@@ -15,7 +15,12 @@ serde_json = "1"
 # Pin exact versions matching the wry bundled with Tauri 2.x;
 # mismatch breaks COM cast() at runtime (ADR-0001).
 webview2-com = "0.39"
-windows = { version = "0.62", features = ["Win32_Foundation"] }
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_ProcessStatus",
+  "Win32_System_Threading",
+] }
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

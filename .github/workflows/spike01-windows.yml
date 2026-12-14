@@ -1,6 +1,10 @@
 name: spike01-windows
 on:
   workflow_dispatch:
+  # No path filter on pull_request: spike-windows is a required
+  # check; path filtering would deadlock PRs that do not touch
+  # spike01/.
+  pull_request:
   push:
     paths:
       - "spike01/**"
@@ -8,7 +12,7 @@ on:
 permissions:
   contents: read
 jobs:
-  windows:
+  spike-windows:
     runs-on: windows-latest
     timeout-minutes: 45
     steps:

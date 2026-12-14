@@ -180,3 +180,66 @@ body::after {
     animation: none;
   }
 }
+
+/* Character roster rows (DESIGN.md v7.0.1 sections 5-6): mount
+   once, update in place. Hover/menu locks the dots at opacity 1
+   and the RAM readout at opacity 0, overlap 0px. */
+.char-row {
+  transition: background-color 150ms var(--ease-out);
+}
+.char-row:hover,
+.char-row.menu-open {
+  background: var(--hover);
+}
+.char-row .ram {
+  transition: opacity 150ms var(--ease-out);
+}
+.char-row .dots {
+  opacity: 0;
+  transition:
+    opacity 150ms var(--ease-out),
+    border-color 150ms var(--ease-out),
+    color 150ms var(--ease-out);
+}
+.char-row:hover .dots,
+.char-row:focus-within .dots,
+.char-row.menu-open .dots {
+  opacity: 1;
+}
+.char-row:hover .ram,
+.char-row:focus-within .ram,
+.char-row.menu-open .ram {
+  opacity: 0;
+}
+.char-row .dots:hover {
+  border-color: var(--line2);
+}
+
+/* Chamfered avatar tile: 4px cut corners, never round. */
+.avatar-tile {
+  width: 34px;
+  height: 34px;
+  clip-path: polygon(
+    4px 0,
+    100% 0,
+    100% calc(100% - 4px),
+    calc(100% - 4px) 100%,
+    0 100%,
+    0 4px
+  );
+}
+
+/* One sliding SAND accent bar beside the Active row. */
+.accent-bar {
+  transition:
+    transform 180ms var(--ease-out),
+    opacity 150ms var(--ease-out);
+}
+
+/* Roster menu: smoked stone-glass, confined to the 272px sidebar,
+   no backdrop-filter. */
+.roster-menu {
+  background: var(--surface2);
+  border: 1px solid var(--line2);
+  box-shadow: var(--shadow-menu);
+}
