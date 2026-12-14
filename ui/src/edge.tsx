@@ -10,7 +10,7 @@ import { useEffect, useRef, useState } from "react";
  * label. Errors never fall back to Direct silently and never
  * show credential or crypto detail. No keyboard shortcuts;
  * native Tab/Enter/Escape only, initial focus on the safe
- * action (Batal) for destructive confirmations.
+ * action (Cancel) for destructive confirmations.
  */
 
 function EdgeShell({
@@ -95,39 +95,39 @@ export function RuntimeMissingView({
   onClose: () => void;
 }) {
   return (
-    <EdgeShell title="WebView2 Runtime belum terpasang">
+    <EdgeShell title="WebView2 Runtime is not installed">
       <p className="pt-2 text-ink2">
-        Lobby membutuhkan Microsoft Edge WebView2 Runtime untuk membuka
-        Character, dan runtime itu belum ada di Windows ini. Pasang sekali saja;
-        Character dan config kamu tidak berubah.
+        Lobby needs the Microsoft Edge WebView2 Runtime to open Characters, and
+        that runtime is not on this Windows yet. Install it once; your
+        Characters and configs do not change.
       </p>
       {state === "installing" ? (
         <p className="pt-3 text-ink3" aria-live="polite">
-          Memasang WebView2 Runtime…
+          Installing WebView2 Runtime…
         </p>
       ) : null}
       {state === "failed" ? (
         <p className="pt-3 text-crimson" role="alert">
-          Pemasangan belum berhasil. Periksa koneksi, lalu coba lagi.
+          Installation did not succeed. Check the connection, then try again.
         </p>
       ) : null}
       {state === "offline" ? (
         <p className="pt-3 text-crimson" role="alert">
-          Tidak ada koneksi untuk mengunduh runtime. Sambungkan internet, lalu
-          coba lagi.
+          No connection to download the runtime. Connect to the internet, then
+          try again.
         </p>
       ) : null}
       <div className="flex gap-2 pt-5">
         <Primary onClick={onInstall} disabled={state === "installing"}>
           {state === "failed" || state === "offline"
-            ? "Coba lagi"
-            : "Pasang WebView2 Runtime"}
+            ? "Try again"
+            : "Install WebView2 Runtime"}
         </Primary>
-        <Secondary onClick={onClose}>Tutup Lobby</Secondary>
+        <Secondary onClick={onClose}>Close Lobby</Secondary>
       </div>
       {state === "installing" ? (
         <p className="pt-2 text-[12px] text-ink4">
-          Tombol pemasangan nonaktif selama runtime dipasang.
+          The install button is disabled while the runtime installs.
         </p>
       ) : null}
     </EdgeShell>
@@ -152,10 +152,10 @@ export function TunnelDroppedView({
   onCloseCharacter: () => void;
 }) {
   return (
-    <EdgeShell title="Koneksi Character terputus dengan aman">
+    <EdgeShell title="Character connection closed safely">
       <p className="pt-2 text-ink2">
-        Tunnel {name} lewat {config} terputus, jadi sesinya dijeda. Character
-        ini tidak dialihkan ke koneksi langsung.
+        The {name} tunnel via {config} dropped, so its session is paused. This
+        Character is not switched to a direct connection.
       </p>
       <p className="flex items-center gap-2 pt-3 text-ink3">
         <span
@@ -165,9 +165,9 @@ export function TunnelDroppedView({
         Fail-Closed · latency —
       </p>
       <div className="flex flex-wrap gap-2 pt-5">
-        <Primary onClick={onRetry}>Coba sambungkan lagi</Primary>
-        <Secondary onClick={onChooseConfig}>Pilih config lain</Secondary>
-        <Secondary onClick={onCloseCharacter}>Tutup Character</Secondary>
+        <Primary onClick={onRetry}>Retry connection</Primary>
+        <Secondary onClick={onChooseConfig}>Choose another config</Secondary>
+        <Secondary onClick={onCloseCharacter}>Close Character</Secondary>
       </div>
     </EdgeShell>
   );
@@ -184,15 +184,15 @@ export function EmptyRosterView({
   onPools: () => void;
 }) {
   return (
-    <EdgeShell title="Belum ada Character">
+    <EdgeShell title="No Characters yet">
       <p className="pt-2 text-ink2">
-        Tambahkan Character untuk mulai, lalu atur proxy pool-nya. Character
-        yang dihapus semua juga kembali ke tampilan ini; vault dan config yang
-        tersimpan tidak berubah.
+        Add a Character to begin, then set up its proxy pool. Removing every
+        Character returns to this same view; the saved vault and configs do not
+        change.
       </p>
       <div className="flex flex-wrap gap-2 pt-5">
         <Primary onClick={onAdd}>+ New Character</Primary>
-        <Secondary onClick={onPools}>Buka Proxy Pools</Secondary>
+        <Secondary onClick={onPools}>Open Proxy Pools</Secondary>
       </div>
     </EdgeShell>
   );
@@ -213,11 +213,10 @@ export function WarmCapView({
   onCancel: () => void;
 }) {
   return (
-    <EdgeShell title="Batas Warm penuh">
+    <EdgeShell title="Warm limit reached">
       <p className="pt-2 text-ink2">
-        Dua Character Warm saat ini menjaga laptop tetap ringan. Untuk
-        menghangatkan {targetName}, pilih satu Character Warm untuk di-suspend;
-        stream latarnya akan berhenti.
+        Two Warm Characters keep the laptop light. To warm {targetName}, choose
+        one Warm Character to suspend; its background stream will stop.
       </p>
       <ul className="pt-3">
         {warm.map((c) => (
@@ -232,14 +231,14 @@ export function WarmCapView({
               </span>
             </span>
             <Secondary onClick={() => onSuspendThenWarm(c.id)}>
-              Suspend {c.name}, lalu Warm {targetName}
+              Suspend {c.name}, then Warm {targetName}
             </Secondary>
           </li>
         ))}
       </ul>
       <div className="flex gap-2 pt-5">
         <Secondary onClick={onCancel} autoFocus>
-          Batal
+          Cancel
         </Secondary>
       </div>
     </EdgeShell>
@@ -249,10 +248,10 @@ export function WarmCapView({
 /** Section 8: waking a Discarded Character, and its failure. */
 export function WakeView({ name }: { name: string }) {
   return (
-    <EdgeShell title={`Membuka ${name}…`}>
+    <EdgeShell title={`Opening ${name}…`}>
       <p className="pt-2 text-ink3" aria-live="polite">
-        Menyiapkan sesi {name}. Character menjadi Active hanya setelah webview
-        siap.
+        Preparing the {name} session. The Character becomes Active only after
+        the webview is ready.
       </p>
     </EdgeShell>
   );
@@ -268,19 +267,19 @@ export function WakeFailedView({
   onBack: () => void;
 }) {
   return (
-    <EdgeShell title={`${name} belum bisa dibuka`}>
+    <EdgeShell title={`${name} could not be opened`}>
       <p className="flex items-center gap-2 pt-2 text-crimson" role="alert">
         <span
           className="inline-block h-[5px] w-[5px] shrink-0 rotate-45 bg-crimson"
           aria-hidden="true"
         />
-        Profil atau koneksi Character ini bermasalah; Character tidak ditandai
-        Active.
+        This Character profile or connection has a problem; the Character is not
+        marked Active.
       </p>
       <div className="flex gap-2 pt-5">
-        <Primary onClick={onRetry}>Coba lagi</Primary>
+        <Primary onClick={onRetry}>Try again</Primary>
         <Secondary onClick={onBack} autoFocus>
-          Kembali ke daftar
+          Back to the list
         </Secondary>
       </div>
     </EdgeShell>
@@ -289,7 +288,7 @@ export function WakeFailedView({
 
 /** A1: Proton slot kick confirmation. Affected Characters are
  * named one per line when the slot is shared (refcount > 1);
- * initial focus stays on Batal. */
+ * initial focus stays on Cancel. */
 export function KickSlotView({
   affected,
   activeConfig,
@@ -307,11 +306,11 @@ export function KickSlotView({
 }) {
   const first = affected[0] ?? targetName;
   return (
-    <EdgeShell title="Pindah slot Proton?">
+    <EdgeShell title="Move the Proton slot?">
       <p className="pt-2 text-ink2">
-        {first} sedang memakai slot Proton lewat {activeConfig}. Mengaktifkan{" "}
-        {newConfig} untuk {targetName} akan menghentikan tunnel {first} dan
-        mempause sesinya. Character lain tidak berubah.
+        {first} is using the Proton slot via {activeConfig}. Activating{" "}
+        {newConfig} for {targetName} will stop the {first} tunnel and pause its
+        session. Other Characters do not change.
       </p>
       {affected.length > 1 ? (
         <ul className="pt-3 text-ink2">
@@ -323,9 +322,9 @@ export function KickSlotView({
         </ul>
       ) : null}
       <div className="flex flex-wrap gap-2 pt-5">
-        <Primary onClick={onConfirm}>Pindah slot ke {targetName}</Primary>
+        <Primary onClick={onConfirm}>Move slot to {targetName}</Primary>
         <Secondary onClick={onCancel} autoFocus>
-          Batal
+          Cancel
         </Secondary>
       </div>
     </EdgeShell>
@@ -349,19 +348,19 @@ export function ExternalLinkView({
   onCancel: () => void;
 }) {
   return (
-    <EdgeShell title="Buka tautan di luar Lobby?">
+    <EdgeShell title="Open link outside Lobby?">
       <p className="pt-2 text-ink2">
-        Tautan ini akan dibuka di browser sistem, di luar sesi dan jalur koneksi{" "}
-        {characterName} di Lobby.
+        This link will open in the system browser, outside the {characterName}{" "}
+        session and connection route in Lobby.
       </p>
       <p className="chrome-log mt-3 p-3 font-mono text-[11px] leading-5 break-all text-ink2">
         {url}
       </p>
       <div className="flex flex-wrap gap-2 pt-5">
-        <Primary onClick={onOpen}>Buka di browser sistem</Primary>
-        <Secondary onClick={onCopy}>Salin tautan</Secondary>
+        <Primary onClick={onOpen}>Open in system browser</Primary>
+        <Secondary onClick={onCopy}>Copy link</Secondary>
         <Secondary onClick={onCancel} autoFocus>
-          Batal
+          Cancel
         </Secondary>
       </div>
     </EdgeShell>
@@ -381,25 +380,25 @@ export function VaultExportView({
   const [error, setError] = useState<string | null>(null);
   const submit = () => {
     if (passphrase.length === 0) {
-      setError("Passphrase tidak boleh kosong.");
+      setError("Passphrase must not be empty.");
       return;
     }
     if (passphrase !== repeat) {
-      setError("Passphrase dan ulangannya tidak cocok.");
+      setError("Passphrase and its repeat do not match.");
       return;
     }
     onExport(passphrase);
   };
   return (
-    <EdgeShell title="Ekspor vault">
+    <EdgeShell title="Export vault">
       <p className="pt-2 text-ink2">
-        File vault berisi Character dan config proxy kamu, terkunci passphrase
-        yang kamu tetapkan di sini. Siapa pun yang punya file dan passphrase-nya
-        bisa membuka isinya.
+        The vault file contains your Characters and proxy configs, locked with
+        the passphrase you set here. Anyone with the file and its passphrase can
+        open its contents.
       </p>
       <div className="flex flex-col gap-2 pt-4">
         <label className="sr-only" htmlFor="vault-export-passphrase">
-          Passphrase vault
+          Vault passphrase
         </label>
         <input
           id="vault-export-passphrase"
@@ -411,14 +410,14 @@ export function VaultExportView({
           className="chrome-input max-w-[320px] px-3 py-2 text-ink1"
         />
         <label className="sr-only" htmlFor="vault-export-repeat">
-          Ulangi passphrase vault
+          Repeat vault passphrase
         </label>
         <input
           id="vault-export-repeat"
           type="password"
           value={repeat}
           onChange={(e) => setRepeat(e.target.value)}
-          placeholder="Ulangi passphrase"
+          placeholder="Repeat passphrase"
           aria-describedby={error ? "vault-export-error" : undefined}
           className="chrome-input max-w-[320px] px-3 py-2 text-ink1"
         />
@@ -428,10 +427,28 @@ export function VaultExportView({
           {error}
         </p>
       ) : null}
+      {passphrase.length === 0 || repeat.length === 0 ? (
+        <p className="pt-2 text-[12px] text-ink4">
+          Enter and repeat the passphrase to enable export.
+        </p>
+      ) : passphrase !== repeat ? (
+        <p className="pt-2 text-[12px] text-ink4">
+          Passphrase and its repeat must match to enable export.
+        </p>
+      ) : null}
       <div className="flex gap-2 pt-5">
-        <Primary onClick={submit}>Ekspor vault</Primary>
+        <Primary
+          onClick={submit}
+          disabled={
+            passphrase.length === 0 ||
+            repeat.length === 0 ||
+            passphrase !== repeat
+          }
+        >
+          Export vault
+        </Primary>
         <Secondary onClick={onCancel} autoFocus>
-          Batal
+          Cancel
         </Secondary>
       </div>
     </EdgeShell>
@@ -452,16 +469,16 @@ export function VaultImportView({
   onCancel: () => void;
 }) {
   return (
-    <EdgeShell title="Impor vault ini?">
+    <EdgeShell title="Import this vault?">
       <p className="pt-2 text-ink2">
-        File ini berisi {characterCount} Character dan {configCount} config.
-        Vault yang sekarang hanya diganti setelah impor berhasil penuh. Bila
-        gagal, vault sekarang tidak berubah.
+        This file contains {characterCount} Characters and {configCount}{" "}
+        configs. The current vault is replaced only after the import fully
+        succeeds. If it fails, the current vault does not change.
       </p>
       <div className="flex gap-2 pt-5">
-        <Primary onClick={onConfirm}>Impor dan ganti</Primary>
+        <Primary onClick={onConfirm}>Import and replace</Primary>
         <Secondary onClick={onCancel} autoFocus>
-          Batal
+          Cancel
         </Secondary>
       </div>
     </EdgeShell>
@@ -490,10 +507,10 @@ export function LeakCheckRow({
 }) {
   const label =
     state === "failed"
-      ? "Leak-check gagal"
+      ? "Leak check failed"
       : state === "passed"
-        ? `Leak-check lulus${checkedAt ? ` · ${checkedAt}` : ""}`
-        : "Belum terverifikasi";
+        ? `Leak check passed${checkedAt ? ` · ${checkedAt}` : ""}`
+        : "Not verified yet";
   return (
     <div className="chrome-row py-3">
       <p className="flex items-center gap-2">
@@ -514,16 +531,16 @@ export function LeakCheckRow({
       </p>
       {state === "failed" ? (
         <p className="pt-1 text-ink3">
-          Jalur {path} terdeteksi di luar tunnel. Detail hanya ada di Logs yang
-          dibuka eksplisit.
+          The {path} route was detected outside the tunnel. Detail lives only in
+          Logs, opened explicitly.
         </p>
       ) : null}
       <div className="flex flex-wrap gap-2 pt-3">
-        <Secondary onClick={onRun}>Jalankan leak-check lagi</Secondary>
-        <Secondary onClick={onPools}>Buka Proxy Pools</Secondary>
+        <Secondary onClick={onRun}>Run leak check again</Secondary>
+        <Secondary onClick={onPools}>Open Proxy Pools</Secondary>
         {onSuspend ? (
           <Secondary onClick={onSuspend}>
-            Suspend Character sampai beres
+            Suspend Character until fixed
           </Secondary>
         ) : null}
       </div>
@@ -562,22 +579,22 @@ export function UpdateRow({
     <div className="chrome-row py-3" aria-live="polite">
       {state.kind === "idle" ? (
         <div className="flex items-center justify-between gap-4">
-          <span className="text-ink2">Pembaruan Lobby</span>
-          <Secondary onClick={onCheck}>Periksa pembaruan</Secondary>
+          <span className="text-ink2">Lobby updates</span>
+          <Secondary onClick={onCheck}>Check for updates</Secondary>
         </div>
       ) : null}
       {state.kind === "available" ? (
         <div className="flex flex-wrap items-center gap-3">
           <span className="flex-1 text-ink1">
-            Lobby {state.version} tersedia.
+            Lobby {state.version} is available.
           </span>
-          <Primary onClick={onDownload}>Unduh</Primary>
-          <Secondary onClick={onLater}>Nanti</Secondary>
+          <Primary onClick={onDownload}>Download</Primary>
+          <Secondary onClick={onLater}>Later</Secondary>
         </div>
       ) : null}
       {state.kind === "downloading" ? (
         <p className="text-ink2">
-          Mengunduh Lobby {state.version}
+          Downloading Lobby {state.version}
           {state.percent === null ? "…" : ` · ${state.percent}%`}
         </p>
       ) : null}
@@ -591,25 +608,25 @@ export function UpdateRow({
               className="inline-block h-[5px] w-[5px] shrink-0 rotate-45 bg-crimson"
               aria-hidden="true"
             />
-            Update tidak terverifikasi — tidak dipasang.
+            Update not verified — not installed.
           </span>
-          <Secondary onClick={onRetry}>Coba lagi</Secondary>
-          <Secondary onClick={onLog}>Lihat log</Secondary>
+          <Secondary onClick={onRetry}>Try again</Secondary>
+          <Secondary onClick={onLog}>View log</Secondary>
         </div>
       ) : null}
       {state.kind === "ready" ? (
         <div>
           <p className="text-ink1">
-            Update siap. Restart Lobby untuk memasangnya.
+            Update ready. Restart Lobby to install it.
           </p>
           {state.closing.length > 0 ? (
             <p className="pt-1 text-ink3">
-              Character yang akan tertutup: {state.closing.join(", ")}.
+              Characters that will close: {state.closing.join(", ")}.
             </p>
           ) : null}
           <div className="flex gap-2 pt-3">
-            <Primary onClick={onRestart}>Restart sekarang</Primary>
-            <Secondary onClick={onLater}>Nanti</Secondary>
+            <Primary onClick={onRestart}>Restart now</Primary>
+            <Secondary onClick={onLater}>Later</Secondary>
           </div>
         </div>
       ) : null}

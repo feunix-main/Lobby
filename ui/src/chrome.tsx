@@ -374,9 +374,7 @@ export function SettingsView({
           {vaultError}
         </p>
       ) : null}
-      <h2 className="heading-shadow pt-6 text-[13px] font-semibold">
-        Pembaruan
-      </h2>
+      <h2 className="heading-shadow pt-6 text-[13px] font-semibold">Updates</h2>
       <UpdateRow
         state={update}
         onDownload={onUpdateDownload}
@@ -456,7 +454,7 @@ export function PoolsView({
     if (!text.includes("[Interface]") || !text.includes("[Peer]")) {
       setDuplicate(null);
       setImportError(
-        "File ini bukan config WireGuard yang bisa dibaca Lobby. Section [Interface] atau [Peer] tidak ditemukan.",
+        "This file is not a WireGuard config Lobby can read. The [Interface] or [Peer] section was not found.",
       );
       return;
     }
@@ -530,7 +528,7 @@ export function PoolsView({
                   className="chrome-button pressable px-3 py-1.5 text-ink1"
                   onClick={() => onKickSlot(pool.name)}
                 >
-                  Aktifkan
+                  Activate
                 </button>
               ) : null}
             </span>
@@ -543,7 +541,7 @@ export function PoolsView({
           type="file"
           accept=".conf"
           className="sr-only"
-          aria-label="File config WireGuard"
+          aria-label="WireGuard config file"
           aria-describedby={importError ? "pool-import-error" : undefined}
           onChange={(e) => {
             const file = e.target.files?.[0];
@@ -566,7 +564,7 @@ export function PoolsView({
               className="chrome-button pressable px-3 py-2 text-ink2"
               onClick={() => fileRef.current?.click()}
             >
-              Pilih file lain
+              Choose another file
             </button>
             <button
               type="button"
@@ -576,7 +574,7 @@ export function PoolsView({
                 setDuplicate(null);
               }}
             >
-              Batal
+              Cancel
             </button>
           </>
         ) : null}
@@ -589,7 +587,7 @@ export function PoolsView({
       {duplicate ? (
         <div className="pt-2">
           <p role="alert" className="text-crimson">
-            Config ini sudah ada di pool sebagai {duplicate}.
+            This config is already in the pool as {duplicate}.
           </p>
           <div className="flex gap-2 pt-2">
             <button
@@ -597,7 +595,7 @@ export function PoolsView({
               className="chrome-button pressable px-3 py-2 text-ink1"
               onClick={() => setDuplicate(null)}
             >
-              Lihat config
+              View config
             </button>
             <button
               type="button"
@@ -607,7 +605,7 @@ export function PoolsView({
                   ...prev,
                   {
                     id: `p-${prev.length + 1}`,
-                    name: `${duplicate} salinan`,
+                    name: `${duplicate} copy`,
                     kind: "WireGuard",
                     status: "Standby",
                   },
@@ -615,7 +613,7 @@ export function PoolsView({
                 setDuplicate(null);
               }}
             >
-              Impor sebagai salinan
+              Import as a copy
             </button>
           </div>
         </div>
@@ -727,7 +725,7 @@ export function ConfirmationView({
           className="chrome-button pressable px-4 py-2 text-ink1"
           onClick={onCancel}
         >
-          Batal
+          Cancel
         </button>
       </div>
     </section>

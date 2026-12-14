@@ -26,7 +26,11 @@ needed).
   full mono URL readout (A2).
 - state-vault-export.png: vault export passphrase fields
   (A3).
-- state-notice.png: demotion notice in the info-bar strip.
+- state-notice.png: demotion notice in the info-bar strip;
+  Archive reads Discarded, agreeing with the notice.
+- state-search-empty.png: search with no match plus Clear
+  search. Empty and runtime frames show no Back to
+  Character and a disabled Search field.
 
 Method: Edge headless rendering the built UI on loopback in
 CI (windows-latest), browser-preview seed, same method as

@@ -68,5 +68,5 @@ Then:
    Releases, matching the configured endpoint.
 
 Until step 1 lands, update checks fail closed into the
-"Update tidak terverifikasi — tidak dipasang." state and
+"Update not verified — not installed." state and
 nothing is downloaded or installed.

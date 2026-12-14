@@ -261,7 +261,7 @@ const CharacterRow = memo(function CharacterRow({
               : routing === "connecting"
                 ? "Proton Connecting"
                 : "Proton Standby";
-  const meta = waking ? "Membuka…" : `${tier} · ${routingLabel}`;
+  const meta = waking ? "Opening…" : `${tier} · ${routingLabel}`;
   const diamond =
     tier === "Active"
       ? "bg-emerald border-emerald"
@@ -442,15 +442,23 @@ export function App() {
         ? []
         : qa === "overflow"
           ? OVERFLOW_SEED
-          : qa === "failclosed" || qa === "tunnel"
-            ? // Headless QA state shot: Active character fail-closed,
-              // locked info-bar alert plus full-area view (section 4).
+          : qa === "notice" || qa === "menu"
+            ? // P1-2: notice and roster agree in the same frame;
+              // Archive really is Discarded when the strip says so.
               PREVIEW_SEED.map((c) =>
-                c.id === "c-1"
-                  ? { ...c, routing: "fail_closed" as Routing }
+                c.id === "c-4"
+                  ? { ...c, tier: "Discarded" as Tier, ram_bytes: null }
                   : c,
               )
-            : PREVIEW_SEED,
+            : qa === "failclosed" || qa === "tunnel"
+              ? // Headless QA state shot: Active character fail-closed,
+                // locked info-bar alert plus full-area view (section 4).
+                PREVIEW_SEED.map((c) =>
+                  c.id === "c-1"
+                    ? { ...c, routing: "fail_closed" as Routing }
+                    : c,
+                )
+              : PREVIEW_SEED,
   );
   const [notice, setNotice] = useState<string | null>(
     qa === "menu" || qa === "notice"
@@ -515,7 +523,7 @@ export function App() {
   const [vaultAttempts, setVaultAttempts] = useState(0);
   const [vaultErrorSeed, setVaultErrorSeed] = useState<string | null>(
     qa === "vault-error"
-      ? "Passphrase tidak membuka vault ini. Periksa lagi, atau pilih file lain."
+      ? "That passphrase does not open this vault. Check it again, or choose another file."
       : null,
   );
   const [update, setUpdate] = useState<UpdateState>(
@@ -904,7 +912,8 @@ export function App() {
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             placeholder="Search Characters"
-            className="chrome-input w-full px-3 py-1.5 text-ink1"
+            disabled={characters.length === 0 || edge?.kind === "runtime"}
+            className="chrome-input w-full px-3 py-1.5 text-ink1 disabled:opacity-32"
           />
         </div>
         {/* Roster scroll region only; the dock below stays fixed
@@ -931,13 +940,12 @@ export function App() {
             />
             {characters.length === 0 ? (
               <p className="px-1 py-2 text-ink3">
-                Selamat datang di Lobby. Tambahkan Character pertamamu untuk
-                mulai.
+                Welcome to Lobby. Add your first Character to begin.
               </p>
             ) : filtered.length === 0 ? (
               <div className="px-1 py-2">
                 <p className="text-ink3">
-                  Tidak ada Character cocok dengan &lsquo;{search.trim()}
+                  No Character matches &lsquo;{search.trim()}
                   &rsquo;.
                 </p>
                 <button
@@ -946,7 +954,7 @@ export function App() {
                   style={{ borderRadius: "var(--r-sm)" }}
                   onClick={() => setSearch("")}
                 >
-                  Bersihkan pencarian
+                  Clear search
                 </button>
               </div>
             ) : (
@@ -1001,7 +1009,7 @@ export function App() {
               {label}
             </button>
           ))}
-          {chromeView ? (
+          {chromeView && characters.length > 0 && edge?.kind !== "runtime" ? (
             <button
               type="button"
               className="pressable border border-transparent px-3 py-2 text-left text-ink2 transition-colors duration-150 hover:bg-hover hover:text-ink1"
@@ -1125,12 +1133,12 @@ export function App() {
                     style={{ color: "var(--plum-ink)" }}
                   >
                     {update.kind === "available"
-                      ? `Lobby ${update.version} tersedia.`
+                      ? `Lobby ${update.version} is available.`
                       : update.kind === "downloading"
-                        ? `Mengunduh Lobby ${update.version}${update.percent === null ? "…" : ` · ${update.percent}%`}`
+                        ? `Downloading Lobby ${update.version}${update.percent === null ? "…" : ` · ${update.percent}%`}`
                         : update.kind === "ready"
-                          ? "Update siap. Restart Lobby untuk memasangnya."
-                          : "Update tidak terverifikasi — tidak dipasang."}
+                          ? "Update ready. Restart Lobby to install it."
+                          : "Update not verified — not installed."}
                   </span>
                   {update.kind === "available" ? (
                     <button
@@ -1142,7 +1150,7 @@ export function App() {
                       }}
                       onClick={updateDownload}
                     >
-                      Unduh
+                      Download
                     </button>
                   ) : update.kind === "ready" ? (
                     <button
@@ -1154,7 +1162,7 @@ export function App() {
                       }}
                       onClick={updateRestart}
                     >
-                      Restart sekarang
+                      Restart now
                     </button>
                   ) : update.kind === "failed" ? (
                     <button
@@ -1166,7 +1174,7 @@ export function App() {
                       }}
                       onClick={updateCheck}
                     >
-                      Coba lagi
+                      Try again
                     </button>
                   ) : null}
                 </>
@@ -1232,13 +1240,17 @@ export function App() {
                   />
                 ) : edge?.kind === "kick" ? (
                   <KickSlotView
-                    affected={[active?.name ?? "Research"]}
+                    affected={[
+                      characters.find(
+                        (c) => c.tier === "Warm" && c.id !== active?.id,
+                      )?.name ?? "Design review",
+                    ]}
                     activeConfig="Proton Free NL"
                     newConfig={edge.pool}
                     targetName={active?.name ?? "Research"}
                     onConfirm={() => {
                       setEdge(null);
-                      setNotice(`Slot Proton pindah ke ${edge.pool}`);
+                      setNotice(`Proton slot moved to ${edge.pool}`);
                     }}
                     onCancel={() => setEdge(null)}
                   />
@@ -1259,7 +1271,7 @@ export function App() {
                         ?.writeText(edge.url)
                         .catch(() => {});
                       setEdge(null);
-                      setNotice("Tautan disalin");
+                      setNotice("Link copied");
                     }}
                     onCancel={() => setEdge(null)}
                   />
@@ -1267,7 +1279,7 @@ export function App() {
                   <VaultExportView
                     onExport={() => {
                       setEdge(null);
-                      setNotice("Vault diekspor: lobby-vault.json");
+                      setNotice("Vault exported: lobby-vault.json");
                     }}
                     onCancel={() => setEdge(null)}
                   />
@@ -1282,8 +1294,8 @@ export function App() {
                       setVaultAttempts(attempts);
                       setVaultErrorSeed(
                         attempts >= 3
-                          ? "Terlalu banyak percobaan. Tunggu sebentar, lalu coba lagi."
-                          : "Passphrase tidak membuka vault ini. Periksa lagi, atau pilih file lain.",
+                          ? "Too many attempts. Wait a moment, then try again."
+                          : "That passphrase does not open this vault. Check it again, or choose another file.",
                       );
                       setEdge(null);
                       setView("settings");
@@ -1346,7 +1358,21 @@ export function App() {
                 ) : view === "pools" ? (
                   <PoolsView
                     leakState={qa === "leak-failed" ? "failed" : "unverified"}
-                    onKickSlot={(pool) => setEdge({ kind: "kick", pool })}
+                    onKickSlot={(pool) => {
+                      // P1-1 guard: holder != target, always. A
+                      // destructive confirmation must never be
+                      // ambiguous about who loses the tunnel.
+                      const holder = characters.find(
+                        (c) => c.tier === "Warm" && c.id !== active?.id,
+                      );
+                      if (!active || !holder || holder.id === active.id) {
+                        setNotice(
+                          "Proton slot is free; no Character loses a tunnel",
+                        );
+                        return;
+                      }
+                      setEdge({ kind: "kick", pool });
+                    }}
                     onSuspendActive={
                       active
                         ? () => runActionConfirmed("suspend", active.id)

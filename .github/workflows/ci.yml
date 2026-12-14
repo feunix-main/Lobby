@@ -76,14 +76,14 @@ jobs:
           grep -q "retry_route" ui/src/App.tsx
           # PR5 edge states: addendum copy folded in, carried
           # notes, updater wiring, no Direct Direct duplication.
-          grep -q "Pindah slot Proton?" ui/src/edge.tsx
-          grep -q "Buka tautan di luar Lobby?" ui/src/edge.tsx
-          grep -q "Ekspor vault" ui/src/edge.tsx
-          grep -q "Impor vault ini?" ui/src/edge.tsx
-          grep -q "WebView2 Runtime belum terpasang" ui/src/edge.tsx
-          grep -q "Koneksi Character terputus dengan aman" ui/src/edge.tsx
-          grep -q "Batas Warm penuh" ui/src/edge.tsx
-          grep -q "Update tidak terverifikasi — tidak dipasang." ui/src/edge.tsx
+          grep -q "Move the Proton slot?" ui/src/edge.tsx
+          grep -q "Open link outside Lobby?" ui/src/edge.tsx
+          grep -q "Export vault" ui/src/edge.tsx
+          grep -q "Import this vault?" ui/src/edge.tsx
+          grep -q "WebView2 Runtime is not installed" ui/src/edge.tsx
+          grep -q "Character connection closed safely" ui/src/edge.tsx
+          grep -q "Warm limit reached" ui/src/edge.tsx
+          grep -q "Update not verified — not installed." ui/src/edge.tsx
           grep -q "Network offline" ui/src/App.tsx
           grep -q "Route paused" ui/src/App.tsx
           grep -q "Route off" ui/src/App.tsx
@@ -95,6 +95,12 @@ jobs:
           grep -q "update_check" src-tauri/src/main.rs
           grep -q "external-link" src-tauri/src/webview_host.rs
           grep -q "pre-release-gates" docs/edge-states-pr5.md
+          # Lux P1/P2: holder != target guard, one Retry label,
+          # full English chrome UI (no Indonesian UI strings).
+          grep -q "slot_kick_is_coherent" crates/lobby-core/src/tier.rs
+          grep -q "holder.id === active.id" ui/src/App.tsx
+          ! grep -rnE "Batal|Pembaruan|Ekspor|Mengunduh|Coba lagi|Pindah slot" ui/src
+          grep -q "Enter and repeat the passphrase" ui/src/edge.tsx
       - name: lobby-core tests + clippy
         run: |
           cargo test -p lobby-core
@@ -190,7 +196,7 @@ jobs:
             # 100%: logical 1280x800 @DSF 1. 125%: logical 1024x640
             # @DSF 1.25 (physical 1280x800), proving the smaller
             # logical viewport Windows 125% scaling produces.
-            foreach ($shot in @(@("edge-100.png", "1", "1280,800", ""), @("edge-125.png", "1.25", "1024,640", ""), @("state-runtime.png", "1", "1280,800", "?qa=runtime"), @("state-tunnel.png", "1", "1280,800", "?qa=tunnel"), @("state-empty.png", "1", "1280,800", "?qa=empty"), @("state-update-available.png", "1", "1280,800", "?qa=update-available"), @("state-update-downloading.png", "1", "1280,800", "?qa=update-downloading"), @("state-update-failed.png", "1", "1280,800", "?qa=update-failed"), @("state-update-ready.png", "1", "1280,800", "?qa=update-ready"), @("state-offline.png", "1", "1280,800", "?qa=offline"), @("state-warm-cap.png", "1", "1280,800", "?qa=warm-cap"), @("state-kick.png", "1", "1280,800", "?qa=kick"), @("state-external.png", "1", "1280,800", "?qa=external"), @("state-vault-export.png", "1", "1280,800", "?qa=vault-export"), @("state-notice.png", "1", "1280,800", "?qa=notice"))) {
+            foreach ($shot in @(@("edge-100.png", "1", "1280,800", ""), @("edge-125.png", "1.25", "1024,640", ""), @("state-runtime.png", "1", "1280,800", "?qa=runtime"), @("state-tunnel.png", "1", "1280,800", "?qa=tunnel"), @("state-empty.png", "1", "1280,800", "?qa=empty"), @("state-update-available.png", "1", "1280,800", "?qa=update-available"), @("state-update-downloading.png", "1", "1280,800", "?qa=update-downloading"), @("state-update-failed.png", "1", "1280,800", "?qa=update-failed"), @("state-update-ready.png", "1", "1280,800", "?qa=update-ready"), @("state-offline.png", "1", "1280,800", "?qa=offline"), @("state-warm-cap.png", "1", "1280,800", "?qa=warm-cap"), @("state-kick.png", "1", "1280,800", "?qa=kick"), @("state-external.png", "1", "1280,800", "?qa=external"), @("state-vault-export.png", "1", "1280,800", "?qa=vault-export"), @("state-notice.png", "1", "1280,800", "?qa=notice"), @("state-search-empty.png", "1", "1280,800", "?qa=search-empty"))) {
               $profile = Join-Path $env:RUNNER_TEMP "edge-profile-$($shot[0])"
               $args = @("--headless", "--disable-gpu", "--no-first-run", "--user-data-dir=$profile", "--window-size=$($shot[2])", "--force-device-scale-factor=$($shot[1])", "--virtual-time-budget=5000", "--screenshot=$(Join-Path $PWD $shot[0])", "http://127.0.0.1:4173/$($shot[3])")
               $proc = Start-Process $edge -ArgumentList $args -Wait -NoNewWindow -PassThru -RedirectStandardError "edge-$($shot[0]).log"
