@@ -16,14 +16,19 @@ import {
  * 32px info-bar reserve strip, square HWND airspace inset.
  * Rows mount once and update in place (memoized, stable keys,
  * unchanged row objects keep identity on telemetry/switch).
- * Tier is always a text label, never color only. Latency is null
- * (Standby) until PR4 routing gives an active tunnel; no fake
- * numbers. Demotion notices use the Dyed Plum info-bar strip:
+ * Tier is always a text label, never color only. Routing is a
+ * second axis (Standby / Active Tunnel / Direct / Fail-Closed);
+ * latency is null unless the tunnel is active, no fake numbers.
+ * A fail-closed character raises the locked info-bar alert with
+ * one visible Retry action; demotion notices use the same strip:
  * DESIGN.md section 4 forbids notifications in the sidebar.
  * No keyboard shortcuts; native Tab/Enter/Escape only.
  */
 
 type Tier = "Active" | "Warm" | "Suspended" | "Discarded";
+
+/** Routing axis from netd, never conflated with memory tier. */
+type Routing = "standby" | "connecting" | "active" | "direct" | "fail_closed";
 
 interface Character {
   id: string;
@@ -31,6 +36,7 @@ interface Character {
   tier: Tier;
   ram_bytes: number | null;
   latency_ms: number | null;
+  routing: Routing;
   last_used: number;
 }
 
@@ -55,6 +61,7 @@ const PREVIEW_SEED: Character[] = [
     tier: "Active",
     ram_bytes: 412 * 1024 * 1024,
     latency_ms: null,
+    routing: "standby",
     last_used: 5,
   },
   {
@@ -63,6 +70,7 @@ const PREVIEW_SEED: Character[] = [
     tier: "Warm",
     ram_bytes: 188 * 1024 * 1024,
     latency_ms: null,
+    routing: "standby",
     last_used: 4,
   },
   {
@@ -71,6 +79,7 @@ const PREVIEW_SEED: Character[] = [
     tier: "Warm",
     ram_bytes: 164 * 1024 * 1024,
     latency_ms: null,
+    routing: "standby",
     last_used: 3,
   },
   {
@@ -79,6 +88,7 @@ const PREVIEW_SEED: Character[] = [
     tier: "Suspended",
     ram_bytes: 231 * 1024 * 1024,
     latency_ms: null,
+    routing: "standby",
     last_used: 2,
   },
   {
@@ -87,6 +97,7 @@ const PREVIEW_SEED: Character[] = [
     tier: "Discarded",
     ram_bytes: null,
     latency_ms: null,
+    routing: "standby",
     last_used: 1,
   },
 ];
@@ -118,7 +129,8 @@ function mergeRows(
       existing.name === incoming.name &&
       existing.tier === incoming.tier &&
       existing.ram_bytes === incoming.ram_bytes &&
-      existing.latency_ms === incoming.latency_ms
+      existing.latency_ms === incoming.latency_ms &&
+      existing.routing === incoming.routing
     ) {
       return existing;
     }
@@ -205,15 +217,23 @@ const CharacterRow = memo(function CharacterRow({
   onMenu,
   onAction,
 }: RowProps) {
-  const { id, name, tier, ram_bytes, latency_ms } = character;
+  const { id, name, tier, ram_bytes, latency_ms, routing } = character;
   // Two axes, never conflated (PR2 P2 note): memory tier first,
-  // Proton routing status second. The row label stays short enough
-  // to read in full ("Active · Proton Standby"); the center keeps
-  // the full "Tier Active · Proton Standby" copy. Standby means
-  // zero traffic and latency null until PR4 gives an active tunnel.
-  const meta = `${tier} · Proton ${
-    latency_ms === null ? "Standby" : `${latency_ms} ms`
-  }`;
+  // routing status second. The row label stays short enough to
+  // read in full ("Active · Proton Standby"); the center keeps
+  // the full copy. Standby means zero traffic and latency null;
+  // Fail-Closed is a text label, never color only.
+  const routingLabel =
+    routing === "active"
+      ? `Proton ${latency_ms === null ? "Active Tunnel" : `${latency_ms} ms`}`
+      : routing === "direct"
+        ? "Direct"
+        : routing === "fail_closed"
+          ? "Fail-Closed"
+          : routing === "connecting"
+            ? "Proton Connecting"
+            : "Proton Standby";
+  const meta = `${tier} · ${routingLabel}`;
   const diamond =
     tier === "Active"
       ? "bg-emerald border-emerald"
@@ -370,6 +390,7 @@ const OVERFLOW_SEED: Character[] = Array.from({ length: 20 }, (_, i) => ({
   tier: i === 0 ? "Active" : i < 3 ? "Warm" : "Discarded",
   ram_bytes: i < 3 ? (412 - i * 100) * 1024 * 1024 : null,
   latency_ms: null,
+  routing: "standby",
   last_used: 20 - i,
 }));
 
@@ -378,7 +399,17 @@ export function App() {
   const seqRef = useRef(10);
   const qa = new URLSearchParams(window.location.search).get("qa");
   const [characters, setCharacters] = useState<Character[]>(
-    inTauri ? [] : qa === "overflow" ? OVERFLOW_SEED : PREVIEW_SEED,
+    inTauri
+      ? []
+      : qa === "overflow"
+        ? OVERFLOW_SEED
+        : qa === "failclosed"
+          ? // Headless QA state shot: Active character fail-closed,
+            // locked info-bar alert with its one visible action.
+            PREVIEW_SEED.map((c) =>
+              c.id === "c-1" ? { ...c, routing: "fail_closed" as Routing } : c,
+            )
+          : PREVIEW_SEED,
   );
   const [notice, setNotice] = useState<string | null>(
     qa === "menu" || qa === "notice"
@@ -556,6 +587,7 @@ export function App() {
           tier: "Discarded",
           ram_bytes: null,
           latency_ms: null,
+          routing: "standby",
           last_used: seq,
         };
         const result = previewTransition([...prev, added], "select", id, seq);
@@ -572,6 +604,25 @@ export function App() {
   const activeIndex = characters.findIndex((c) => c.tier === "Active");
   const active = activeIndex >= 0 ? characters[activeIndex] : undefined;
   const warmCount = characters.filter((c) => c.tier === "Warm").length;
+  // Fail-closed alert (EDGE-STATES section 4): locked copy, one
+  // visible action. The alert takes the info-bar strip over routine
+  // notices; retry is the only trigger of new traffic, there is no
+  // silent auto-reconnect and no fall back to Direct.
+  const failClosed = characters.find((c) => c.routing === "fail_closed");
+  const retryFailClosed = useCallback(() => {
+    if (!failClosed) return;
+    if (!inTauri) {
+      setCharacters((prev) =>
+        prev.map((c) =>
+          c.id === failClosed.id ? { ...c, routing: "standby" as Routing } : c,
+        ),
+      );
+      return;
+    }
+    void invoke<RosterDto>("retry_route", { id: failClosed.id })
+      .then(applySnapshot)
+      .catch(() => {});
+  }, [failClosed, applySnapshot]);
 
   return (
     <div className="flex h-full bg-chassis">
@@ -700,11 +751,37 @@ export function App() {
                 never change when a notice appears. One line, one
                 action. */}
             <div
-              className={`flex items-center gap-3 px-4 ${notice ? "info-bar-notice" : ""}`}
+              className={`flex items-center gap-3 px-4 ${failClosed || notice ? "info-bar-notice" : ""}`}
               style={{ height: "var(--infobar-h)" }}
               aria-live="polite"
             >
-              {notice ? (
+              {failClosed ? (
+                <>
+                  <span
+                    className="inline-block h-[5px] w-[5px] shrink-0 rotate-45"
+                    style={{ background: "var(--plum-diamond)" }}
+                    aria-hidden="true"
+                  />
+                  <span
+                    className="min-w-0 flex-1 truncate"
+                    style={{ color: "var(--plum-ink)" }}
+                    role="alert"
+                  >
+                    Tunnel dropped · Session paused — direct traffic blocked
+                  </span>
+                  <button
+                    type="button"
+                    className="pressable shrink-0 border border-transparent px-2 py-0.5"
+                    style={{
+                      borderRadius: "var(--r-sm)",
+                      color: "var(--plum-dim)",
+                    }}
+                    onClick={retryFailClosed}
+                  >
+                    Retry connection
+                  </button>
+                </>
+              ) : notice ? (
                 <>
                   <span
                     className="inline-block h-[5px] w-[5px] shrink-0 rotate-45"
@@ -765,7 +842,17 @@ export function App() {
                 </p>
                 <p className="text-ink4">
                   {active
-                    ? `Tier ${active.tier} · Proton ${active.latency_ms === null ? "Standby" : `${active.latency_ms} ms`}`
+                    ? `Tier ${active.tier} · ${
+                        active.routing === "active"
+                          ? `Proton Active Tunnel${active.latency_ms === null ? "" : ` · ${active.latency_ms} ms`}`
+                          : active.routing === "direct"
+                            ? "Direct"
+                            : active.routing === "fail_closed"
+                              ? "Fail-Closed"
+                              : active.routing === "connecting"
+                                ? "Proton Connecting"
+                                : "Proton Standby"
+                      }`
                     : "Add a character to begin"}
                 </p>
               </section>

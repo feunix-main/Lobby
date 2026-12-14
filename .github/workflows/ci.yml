@@ -57,7 +57,9 @@ jobs:
           ! grep -rn "<select" ui/src
           grep -q "memo(function CharacterRow" ui/src/App.tsx
           grep -q "Standby" ui/src/App.tsx
-          grep -q "Tier .* Proton" ui/src/App.tsx
+          grep -qF 'Tier ${active.tier}' ui/src/App.tsx
+          grep -q "Proton Active Tunnel" ui/src/App.tsx
+          grep -q "Proton Standby" ui/src/App.tsx
           grep -q "cselect" ui/src/chrome.tsx
           # DESIGN.md section 4: zero notifications in the 272px
           # sidebar. No notification library, component, or call may
@@ -66,15 +68,21 @@ jobs:
           ! grep -rniE "sonner|toaster|toast" ui/src ui/package.json ui/pnpm-lock.yaml
           grep -q "info-bar-notice" ui/src/App.tsx
           grep -q "inline-feedback" ui/src/chrome.tsx
+          # PR4 fail-closed alert: locked copy, one visible action,
+          # routing axis labels present.
+          grep -q "Tunnel dropped · Session paused — direct traffic blocked" ui/src/App.tsx
+          grep -q "Retry connection" ui/src/App.tsx
+          grep -q "Fail-Closed" ui/src/App.tsx
+          grep -q "retry_route" ui/src/App.tsx
       - name: lobby-core tests + clippy
         run: |
           cargo test -p lobby-core
           cargo clippy -p lobby-core --all-targets -- -D warnings
-      - name: netd vet + test
+      - name: netd vet + test (fail-closed suite, race)
         working-directory: netd
         run: |
           go vet ./...
-          go test ./...
+          go test -race -count=1 -timeout 300s ./...
       - name: ui frozen install, biome, typecheck, build
         working-directory: ui
         run: |
@@ -89,6 +97,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.25"
+          cache: false
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 11.29.1
@@ -97,6 +109,19 @@ jobs:
           node-version: 24
           cache: pnpm
           cache-dependency-path: ui/pnpm-lock.yaml
+      - name: netd vet + test (fail-closed suite, Windows exclusive bind)
+        working-directory: netd
+        run: |
+          go vet ./...
+          go test -count=1 -timeout 300s -v ./...
+      - name: build netd sidecar (externalBin)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force src-tauri/binaries | Out-Null
+          Push-Location netd
+          go build -o ../src-tauri/binaries/lobby-netd-x86_64-pc-windows-msvc.exe .
+          Pop-Location
+          Get-Item src-tauri/binaries/lobby-netd-x86_64-pc-windows-msvc.exe | Format-Table Name, Length
       - name: ui frozen install + build
         working-directory: ui
         run: |
@@ -119,7 +144,7 @@ jobs:
           Get-Content lobby-stderr.log
           if (-not (Select-String -Path lobby-stderr.log -Pattern "cast ICoreWebView2_3 ok")) { throw "ICoreWebView2_3 cast not evidenced" }
           if (-not (Select-String -Path lobby-stderr.log -Pattern "cast ICoreWebView2_19 ok")) { throw "ICoreWebView2_19 cast not evidenced" }
-      - name: chrome screenshots 100% and 125% plus state shots (Edge headless, built UI)
+      - name: routing screenshots 100% and 125% plus fail-closed state shot (Edge headless, built UI)
         shell: pwsh
         run: |
           $edge = @("C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe", "C:\Program Files\Microsoft\Edge\Application\msedge.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
@@ -138,7 +163,7 @@ jobs:
             # 100%: logical 1280x800 @DSF 1. 125%: logical 1024x640
             # @DSF 1.25 (physical 1280x800), proving the smaller
             # logical viewport Windows 125% scaling produces.
-            foreach ($shot in @(@("chrome-100.png", "1", "1280,800", "?qa=settings"), @("chrome-125.png", "1.25", "1024,640", "?qa=settings"), @("state-menu-notice.png", "1", "1280,800", "?qa=menu"), @("state-pools.png", "1", "1280,800", "?qa=pools"), @("state-logs.png", "1", "1280,800", "?qa=logs"), @("state-cselect-open.png", "1", "1280,800", "?qa=cselect"), @("state-scrollbar-100.png", "1", "1280,800", "?qa=overflow"), @("state-scrollbar-125.png", "1.25", "1024,640", "?qa=overflow"), @("state-remove-confirm.png", "1", "1280,800", "?qa=remove"), @("state-export-confirm.png", "1", "1280,800", "?qa=export"))) {
+            foreach ($shot in @(@("routing-100.png", "1", "1280,800", ""), @("routing-125.png", "1.25", "1024,640", ""), @("state-failclosed.png", "1", "1280,800", "?qa=failclosed"), @("state-pools.png", "1", "1280,800", "?qa=pools"))) {
               $profile = Join-Path $env:RUNNER_TEMP "edge-profile-$($shot[0])"
               $args = @("--headless", "--disable-gpu", "--no-first-run", "--user-data-dir=$profile", "--window-size=$($shot[2])", "--force-device-scale-factor=$($shot[1])", "--virtual-time-budget=5000", "--screenshot=$(Join-Path $PWD $shot[0])", "http://127.0.0.1:4173/$($shot[3])")
               $proc = Start-Process $edge -ArgumentList $args -Wait -NoNewWindow -PassThru -RedirectStandardError "edge-$($shot[0]).log"
@@ -148,7 +173,7 @@ jobs:
           } finally {
             Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
           }
-          Get-ChildItem chrome-*.png, state-*.png | Format-Table Name, Length
+          Get-ChildItem routing-*.png, state-*.png | Format-Table Name, Length
       - name: moat pixel-sample assertion (permanent)
         shell: pwsh
         run: |
@@ -157,7 +182,7 @@ jobs:
           # 100% screenshot. Tolerance +-4 per channel absorbs the
           # static grain veil overlay (measured #080705/#060503).
           Add-Type -AssemblyName System.Drawing
-          $img = [System.Drawing.Bitmap]::FromFile((Join-Path $PWD "chrome-100.png"))
+          $img = [System.Drawing.Bitmap]::FromFile((Join-Path $PWD "routing-100.png"))
           try {
             foreach ($pt in @(@(800,12), @(800,787), @(274,400), @(1267,400))) {
               $c = $img.GetPixel($pt[0], $pt[1])
@@ -169,13 +194,13 @@ jobs:
           } finally { $img.Dispose() }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: lobby-pr3-nsis
+          name: lobby-pr4-nsis
           path: target/release/bundle/nsis/*.exe
           if-no-files-found: warn
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: lobby-pr3-screenshots
+          name: lobby-pr4-screenshots
           path: |
-            chrome-*.png
+            routing-*.png
             state-*.png
           if-no-files-found: warn

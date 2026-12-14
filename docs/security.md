@@ -6,9 +6,11 @@ The `main` branch is protected by the `protect-main` repository ruleset.
 
 - Changes land through a pull request. Direct pushes to `main` are not
   the normal flow.
-- Required status checks must pass before merging:
-  `analyze (actions)`, `analyze (go)`, `analyze (javascript-typescript)`,
-  and `analyze (rust)` from the CodeQL workflow.
+- Required status checks must pass before merging (7):
+  `ubuntu` and `windows` from the `ci` workflow, `spike-windows`
+  from the Spike 01 workflow, and `analyze (actions)`,
+  `analyze (go)`, `analyze (javascript-typescript)`, and
+  `analyze (rust)` from the CodeQL workflow.
 - No approving review is required. Lobby has a single maintainer, so a
   required approval would deadlock merges; the pull request itself is
   the reviewable record.
@@ -17,12 +19,9 @@ The `main` branch is protected by the `protect-main` repository ruleset.
   only. Normal work, including maintainer work, goes through a branch
   and a pull request with green required checks.
 
-The product `ci` and `spike01-windows` workflows are path-filtered and
-run on branch pushes. Their results are visible on the pull request
-head commit, but they are not ruleset-required checks, because a
-documentation-only pull request does not trigger them and would never
-become mergeable. Adding them as required checks needs those workflows
-to run on every pull request first.
+The `ci` and `spike01-windows` workflows run on every pull request
+(no path filter), so their checks can be ruleset-required without
+deadlocking documentation-only pull requests.
 
 ## Dependencies
 

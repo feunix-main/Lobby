@@ -8,8 +8,10 @@ import { useEffect, useRef, useState } from "react";
  * Dropdowns are the custom .cselect only (zero native select) and
  * live only inside chrome views, never over a visible account
  * webview. Copy follows EDGE-STATES.md where it applies; routing
- * itself lands in PR4, so pool actions here are local state only
- * and every pool reads Standby (zero traffic, latency null).
+ * assignment lands with the vault, so pool actions here are local
+ * state only and every pool reads Standby (zero traffic, latency
+ * null). The routing engine itself (lobby-netd, single Proton
+ * slot, fail-closed) is live behind each Character endpoint.
  */
 
 export type ChromeView = "settings" | "pools" | "logs";
@@ -404,7 +406,8 @@ export function PoolsView() {
       </h1>
       <p className="pt-1 text-ink3">
         Every pool is Standby: zero traffic, latency null, no background health
-        check. A pool only connects from an explicit click.
+        check. A pool only connects from an explicit click, and a dropped tunnel
+        pauses the session instead of falling back to Direct.
       </p>
       <div className="pt-3">
         <Row
