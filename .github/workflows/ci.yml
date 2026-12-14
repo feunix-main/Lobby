@@ -74,7 +74,7 @@ jobs:
         shell: pwsh
         working-directory: src-tauri
         run: |
-          pnpm --dir ../ui dlx @tauri-apps/cli@2 build --bundles nsis
+          pnpm dlx @tauri-apps/cli@2 build --bundles nsis
       - name: runtime smoke (cast evidence)
         shell: pwsh
         run: |
