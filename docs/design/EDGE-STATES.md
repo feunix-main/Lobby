@@ -174,3 +174,33 @@ Rasio terhadap chassis `#16130F` / canvas `#171410` / surface
 `--accent-ink` di atas `--accent` 8.28. Semua token teks lulus AA
 teks normal (≥4.5:1) di ketiga permukaan; tidak ada token `faint`
 era lama. Label status tetap `--ink3` ke atas.
+
+## 11. Addendum A1 — Konfirmasi kick slot Proton (full-area chrome view)
+
+Judul: "Pindah slot Proton?"
+Isi: "<Character A> sedang memakai slot Proton lewat <config aktif>. Mengaktifkan <config baru> untuk <Character B> akan menghentikan tunnel <Character A> dan mempause sesinya. Character lain tidak berubah." Bila slot dipakai bersama (refcount > 1), isi menyebut semua Character terdampak dengan nama, satu per baris.
+Aksi: "Pindah slot ke <Character B>" dan "Batal" (fokus awal di Batal). Setelah pindah: feedback inline di status bar; Character yang kehilangan slot masuk Standby/Fail-Closed sesuai state-nya, tidak pernah diam-diam jatuh ke Direct.
+
+## 12. Addendum A2 — Konfirmasi external link (full-area chrome view)
+
+Judul: "Buka tautan di luar Lobby?"
+Isi: "Tautan ini akan dibuka di browser sistem, di luar sesi dan jalur koneksi <Character> di Lobby." Di bawahnya URL lengkap sebagai readout mono yang bisa dibaca utuh (wrap, tidak dipotong diam-diam).
+Aksi: "Buka di browser sistem", "Salin tautan", "Batal" (fokus awal di Batal). Tidak pernah terbuka otomatis; hanya dari klik eksplisit user di webview akun yang dicegat host.
+
+## 13. Addendum A3 — Vault export (full-area chrome view)
+
+Judul: "Ekspor vault"
+Isi: "File vault berisi Character dan config proxy kamu, terkunci passphrase yang kamu tetapkan di sini. Siapa pun yang punya file dan passphrase-nya bisa membuka isinya."
+Field: passphrase + ulangi passphrase, error inline crimson + teks bila tidak cocok/kosong. Aksi: "Ekspor vault" dan "Batal". Berhasil: feedback inline status bar menyebut nama file saja, tanpa path lengkap.
+
+## 14. Addendum A4 — Vault import, konfirmasi ganti (full-area chrome view; error passphrase tetap §3)
+
+Judul: "Impor vault ini?"
+Isi: menyebut jumlah Character dan config di dalam file, lalu: "Vault yang sekarang hanya diganti setelah impor berhasil penuh. Bila gagal, vault sekarang tidak berubah."
+Aksi: "Impor dan ganti" dan "Batal" (fokus awal di Batal).
+
+## 15. Addendum A5 — WebView2 Runtime belum ada (full-area chrome view, melengkapi §9)
+
+Judul: "WebView2 Runtime belum terpasang"
+Isi: "Lobby membutuhkan Microsoft Edge WebView2 Runtime untuk membuka Character, dan runtime itu belum ada di Windows ini. Pasang sekali saja; Character dan config kamu tidak berubah."
+Aksi: "Pasang WebView2 Runtime" dan "Tutup Lobby". Saat memasang: label tenang "Memasang WebView2 Runtime…" tanpa spinner besar, tombol nonaktif dengan alasan terbaca. Gagal: kembali ke view yang sama, penyebab terbaca satu baris + "Coba lagi" dan "Tutup Lobby". Bila tidak ada koneksi untuk bootstrapper: "Tidak ada koneksi untuk mengunduh runtime. Sambungkan internet, lalu coba lagi." — mekanisme downloadBootstrapper/offlineInstaller tetap wilayah Zen.

@@ -10,7 +10,10 @@
 //!   `accounts/<id>`, recreated on select.
 
 use lobby_core::{Rect, Tier};
-use tauri::{AppHandle, LogicalPosition, LogicalSize, Manager, WebviewBuilder, WebviewUrl, Window};
+#[cfg_attr(not(windows), allow(unused_imports))]
+use tauri::{
+    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, WebviewBuilder, WebviewUrl, Window,
+};
 
 /// Child webview label for a character id. Ids are host-generated
 /// (`c-<n>`), so the label is always a safe identifier.
@@ -69,7 +72,7 @@ pub fn create_account_webview(
         LogicalPosition::new(rect.x, rect.y),
         LogicalSize::new(rect.width, rect.height),
     )?;
-    install_com_hooks(&webview, proxy);
+    install_com_hooks(&webview, proxy, id);
     Ok(())
 }
 
@@ -175,7 +178,7 @@ fn try_suspend(_app: &AppHandle, _id: &str) {}
 fn resume(_app: &AppHandle, _id: &str) {}
 
 #[cfg(not(windows))]
-fn install_com_hooks(_webview: &tauri::Webview, _proxy: &ProxyEndpoint) {}
+fn install_com_hooks(_webview: &tauri::Webview, _proxy: &ProxyEndpoint, _id: &str) {}
 
 #[cfg(windows)]
 fn with_core<F>(app: &AppHandle, id: &str, f: F)
@@ -244,7 +247,7 @@ fn resume(app: &AppHandle, id: &str) {
 }
 
 #[cfg(windows)]
-fn install_com_hooks(webview: &tauri::Webview, proxy: &ProxyEndpoint) {
+fn install_com_hooks(webview: &tauri::Webview, proxy: &ProxyEndpoint, id: &str) {
     use webview2_com::Microsoft::Web::WebView2::Win32::*;
     use windows::core::Interface;
 
@@ -256,6 +259,8 @@ fn install_com_hooks(webview: &tauri::Webview, proxy: &ProxyEndpoint) {
     // netd unauthenticated and fail closed at 407.
     let endpoint = format!("http://127.0.0.1:{}", proxy.port);
     let token = proxy.token.clone();
+    let app_handle = webview.app_handle().clone();
+    let account_id = id.to_string();
 
     let _ = webview.with_webview(move |platform| unsafe {
         let controller = platform.controller();
@@ -303,12 +308,22 @@ fn install_com_hooks(webview: &tauri::Webview, proxy: &ProxyEndpoint) {
             }
             Err(e) => eprintln!("lobby: cast ICoreWebView2_10 FAILED: {e}"),
         }
-        // NewWindowRequested: always handled in-account, never the
-        // system browser without an explicit user gesture.
+        // NewWindowRequested (addendum A2): always handled, never
+        // opened in the system browser automatically. The URI is
+        // emitted to the chrome UI, which shows the full-area
+        // external-link confirmation; only an explicit click
+        // there opens the system browser.
         let nw_handler =
-            webview2_com::NewWindowRequestedEventHandler::create(Box::new(|_sender, args| {
+            webview2_com::NewWindowRequestedEventHandler::create(Box::new(move |_sender, args| {
                 let args = args.expect("args");
                 args.SetHandled(true)?;
+                let mut uri = windows::core::PWSTR::null();
+                args.Uri(&mut uri)?;
+                let uri = uri.to_string().unwrap_or_default();
+                let _ = app_handle.emit(
+                    "external-link",
+                    serde_json::json!({ "url": uri, "id": account_id }),
+                );
                 Ok(())
             }));
         let mut cookie = 0i64;

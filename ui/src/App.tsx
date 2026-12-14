@@ -9,6 +9,20 @@ import {
   PoolsView,
   SettingsView,
 } from "./chrome";
+import {
+  EmptyRosterView,
+  ExternalLinkView,
+  KickSlotView,
+  RuntimeMissingView,
+  type RuntimeState,
+  TunnelDroppedView,
+  type UpdateState,
+  VaultExportView,
+  VaultImportView,
+  WakeFailedView,
+  WakeView,
+  WarmCapView,
+} from "./edge";
 
 /**
  * PR3 chrome views on the PR2 roster and PR1 shell: fixed 272px
@@ -202,6 +216,7 @@ function previewTransition(
 
 interface RowProps {
   character: Character;
+  waking: boolean;
   menuOpen: boolean;
   menuUp: boolean;
   onSelect: (id: string) => void;
@@ -211,6 +226,7 @@ interface RowProps {
 
 const CharacterRow = memo(function CharacterRow({
   character,
+  waking,
   menuOpen,
   menuUp,
   onSelect,
@@ -223,17 +239,29 @@ const CharacterRow = memo(function CharacterRow({
   // read in full ("Active · Proton Standby"); the center keeps
   // the full copy. Standby means zero traffic and latency null;
   // Fail-Closed is a text label, never color only.
+  // Proposed two-axis semantics (Lux QA, PR5): the tier axis
+  // says how alive the session is, the route axis says what
+  // traffic may do. Suspended reads "Route paused" and
+  // Discarded "Route off" instead of "Proton Standby", because
+  // neither holds the Proton slot nor sends packets; Standby
+  // is reserved for Active/Warm Characters whose assigned
+  // config is waiting with zero traffic. Fail-Closed overrides
+  // every tier.
   const routingLabel =
-    routing === "active"
-      ? `Proton ${latency_ms === null ? "Active Tunnel" : `${latency_ms} ms`}`
-      : routing === "direct"
-        ? "Direct"
-        : routing === "fail_closed"
-          ? "Fail-Closed"
-          : routing === "connecting"
-            ? "Proton Connecting"
-            : "Proton Standby";
-  const meta = `${tier} · ${routingLabel}`;
+    routing === "fail_closed"
+      ? "Fail-Closed"
+      : tier === "Suspended"
+        ? "Route paused"
+        : tier === "Discarded"
+          ? "Route off"
+          : routing === "active"
+            ? `Proton ${latency_ms === null ? "Active Tunnel" : `${latency_ms} ms`}`
+            : routing === "direct"
+              ? "Direct"
+              : routing === "connecting"
+                ? "Proton Connecting"
+                : "Proton Standby";
+  const meta = waking ? "Membuka…" : `${tier} · ${routingLabel}`;
   const diamond =
     tier === "Active"
       ? "bg-emerald border-emerald"
@@ -394,6 +422,15 @@ const OVERFLOW_SEED: Character[] = Array.from({ length: 20 }, (_, i) => ({
   last_used: 20 - i,
 }));
 
+type EdgeView =
+  | { kind: "runtime"; state: RuntimeState }
+  | { kind: "warm-cap"; targetId: string }
+  | { kind: "kick"; pool: string }
+  | { kind: "external"; url: string; name: string }
+  | { kind: "vault-export" }
+  | { kind: "vault-import" }
+  | { kind: "wake-failed"; id: string; name: string };
+
 export function App() {
   const paperBRef = useRef<HTMLDivElement>(null);
   const seqRef = useRef(10);
@@ -401,15 +438,19 @@ export function App() {
   const [characters, setCharacters] = useState<Character[]>(
     inTauri
       ? []
-      : qa === "overflow"
-        ? OVERFLOW_SEED
-        : qa === "failclosed"
-          ? // Headless QA state shot: Active character fail-closed,
-            // locked info-bar alert with its one visible action.
-            PREVIEW_SEED.map((c) =>
-              c.id === "c-1" ? { ...c, routing: "fail_closed" as Routing } : c,
-            )
-          : PREVIEW_SEED,
+      : qa === "empty"
+        ? []
+        : qa === "overflow"
+          ? OVERFLOW_SEED
+          : qa === "failclosed" || qa === "tunnel"
+            ? // Headless QA state shot: Active character fail-closed,
+              // locked info-bar alert plus full-area view (section 4).
+              PREVIEW_SEED.map((c) =>
+                c.id === "c-1"
+                  ? { ...c, routing: "fail_closed" as Routing }
+                  : c,
+              )
+            : PREVIEW_SEED,
   );
   const [notice, setNotice] = useState<string | null>(
     qa === "menu" || qa === "notice"
@@ -417,16 +458,87 @@ export function App() {
       : null,
   );
   const [view, setView] = useState<ChromeView | null>(
-    qa === "settings" || qa === "pools" || qa === "logs" || qa === "cselect"
-      ? qa === "cselect"
+    qa === "settings" ||
+      qa === "pools" ||
+      qa === "logs" ||
+      qa === "cselect" ||
+      qa === "vault-error" ||
+      qa?.startsWith("update-")
+      ? qa === "cselect" || qa === "vault-error" || qa?.startsWith("update-")
         ? "settings"
-        : qa
+        : (qa as ChromeView)
       : qa === "overflow"
         ? "logs"
-        : null,
+        : qa === "leak-failed" || qa === "pool-duplicate"
+          ? "pools"
+          : null,
   );
   const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
-  const chromeView = view !== null || confirmation !== null;
+  const [edge, setEdge] = useState<EdgeView | null>(
+    qa === "runtime"
+      ? { kind: "runtime", state: "missing" }
+      : qa === "runtime-offline"
+        ? { kind: "runtime", state: "offline" }
+        : qa === "runtime-failed"
+          ? { kind: "runtime", state: "failed" }
+          : qa === "runtime-installing"
+            ? { kind: "runtime", state: "installing" }
+            : qa === "warm-cap"
+              ? { kind: "warm-cap", targetId: "c-4" }
+              : qa === "kick"
+                ? { kind: "kick", pool: "Proton Free JP" }
+                : qa === "external"
+                  ? {
+                      kind: "external",
+                      url: "https://example.com/some/long/path?ref=lobby",
+                      name: "Research",
+                    }
+                  : qa === "vault-export" || qa === "export"
+                    ? { kind: "vault-export" }
+                    : qa === "vault-import"
+                      ? { kind: "vault-import" }
+                      : qa === "wake-failed"
+                        ? {
+                            kind: "wake-failed",
+                            id: "c-5",
+                            name: "Old project with a long name",
+                          }
+                        : null,
+  );
+  const [search, setSearch] = useState(qa === "search-empty" ? "zzz" : "");
+  const [offline, setOffline] = useState(
+    qa === "offline" || (typeof navigator !== "undefined" && !navigator.onLine),
+  );
+  const [wakingId, setWakingId] = useState<string | null>(
+    qa === "wake" ? "c-5" : null,
+  );
+  const [vaultAttempts, setVaultAttempts] = useState(0);
+  const [vaultErrorSeed, setVaultErrorSeed] = useState<string | null>(
+    qa === "vault-error"
+      ? "Passphrase tidak membuka vault ini. Periksa lagi, atau pilih file lain."
+      : null,
+  );
+  const [update, setUpdate] = useState<UpdateState>(
+    qa === "update-available"
+      ? { kind: "available", version: "0.2.0" }
+      : qa === "update-downloading"
+        ? { kind: "downloading", version: "0.2.0", percent: 42 }
+        : qa === "update-failed"
+          ? { kind: "failed" }
+          : qa === "update-ready"
+            ? { kind: "ready", version: "0.2.0", closing: ["Research"] }
+            : { kind: "idle" },
+  );
+  const charactersRef = useRef(characters);
+  charactersRef.current = characters;
+  const failClosedEarly = characters.find((c) => c.routing === "fail_closed");
+  const chromeView =
+    view !== null ||
+    confirmation !== null ||
+    edge !== null ||
+    wakingId !== null ||
+    characters.length === 0 ||
+    failClosedEarly !== undefined;
   const [menu, setMenu] = useState<{ id: string; up: boolean } | null>(
     qa === "menu" ? { id: "c-2", up: false } : null,
   );
@@ -454,11 +566,40 @@ export function App() {
         );
       }),
       listen<RosterDto>("roster", (event) => applySnapshot(event.payload)),
+      // A2: host intercepts NewWindowRequested and asks here;
+      // nothing opens in the system browser automatically.
+      listen<{ url: string; id: string }>("external-link", (event) => {
+        setEdge({
+          kind: "external",
+          url: event.payload.url,
+          name:
+            charactersRef.current.find((c) => c.id === event.payload.id)
+              ?.name ?? "Character",
+        });
+      }),
+      listen<{ percent: number | null }>("update-progress", (event) => {
+        setUpdate((prev) =>
+          prev.kind === "downloading"
+            ? { ...prev, percent: event.payload.percent }
+            : prev,
+        );
+      }),
     ];
     return () => {
       for (const p of unlisteners) void p.then((unlisten) => unlisten());
     };
   }, [applySnapshot]);
+
+  useEffect(() => {
+    const onOnline = () => setOffline(false);
+    const onOffline = () => setOffline(true);
+    window.addEventListener("online", onOnline);
+    window.addEventListener("offline", onOffline);
+    return () => {
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("offline", onOffline);
+    };
+  }, []);
 
   useEffect(() => {
     const el = paperBRef.current;
@@ -509,6 +650,9 @@ export function App() {
           if (result.notice) setNotice(result.notice);
           return result.chars;
         });
+        if (action === "select") {
+          window.setTimeout(() => setWakingId(null), 600);
+        }
         return;
       }
       const call =
@@ -517,7 +661,29 @@ export function App() {
           : action === "remove"
             ? invoke<RosterDto>("remove_character", { id })
             : invoke<RosterDto>("set_character_tier", { id, action });
-      void call.then(applySnapshot).catch(() => {});
+      void call
+        .then((dto) => {
+          setWakingId(null);
+          applySnapshot(dto);
+        })
+        .catch(() => {
+          // Section 8: a failed wake is a full-area error, never
+          // a Character silently marked Active.
+          if (action === "select") {
+            setWakingId((waking) => {
+              if (waking === id) {
+                setEdge({
+                  kind: "wake-failed",
+                  id,
+                  name:
+                    charactersRef.current.find((c) => c.id === id)?.name ??
+                    "Character",
+                });
+              }
+              return null;
+            });
+          }
+        });
     },
     [applySnapshot],
   );
@@ -534,13 +700,6 @@ export function App() {
           setConfirmation(null);
           runActionConfirmed("remove", "c-1");
         },
-      });
-    } else if (qa === "export") {
-      setConfirmation({
-        title: "Export vault?",
-        body: "An encrypted copy of the vault file is written where you choose. The current vault stays untouched.",
-        confirmLabel: "Export vault",
-        onConfirm: () => setConfirmation(null),
       });
     }
   }, [qa, runActionConfirmed]);
@@ -560,6 +719,24 @@ export function App() {
           },
         });
         return;
+      }
+      const target = characters.find((c) => c.id === id);
+      // Section 1: a third Warm at cap asks first; no silent
+      // LRU demotion on the explicit Warm path.
+      if (
+        action === "warm" &&
+        target &&
+        target.tier !== "Warm" &&
+        target.tier !== "Active" &&
+        characters.filter((c) => c.tier === "Warm").length >= 2
+      ) {
+        setEdge({ kind: "warm-cap", targetId: id });
+        return;
+      }
+      // Section 8: waking a Discarded Character shows the calm
+      // chrome surface until the webview is ready.
+      if (action === "select" && target?.tier === "Discarded") {
+        setWakingId(id);
       }
       runActionConfirmed(action, id);
     },
@@ -624,6 +801,87 @@ export function App() {
       .catch(() => {});
   }, [failClosed, applySnapshot]);
 
+  // Updater (section 6): check/download/restart are explicit
+  // clicks only. Verification failure is the failed state and
+  // never offers install-anyway; restart is never automatic.
+  const updateCheck = useCallback(() => {
+    if (!inTauri) {
+      setUpdate({ kind: "available", version: "0.2.0" });
+      return;
+    }
+    void invoke<{ version: string | null }>("update_check")
+      .then((result) =>
+        setUpdate(
+          result.version
+            ? { kind: "available", version: result.version }
+            : { kind: "idle" },
+        ),
+      )
+      .catch(() => setUpdate({ kind: "failed" }));
+  }, []);
+  const updateDownload = useCallback(() => {
+    const version = update.kind === "available" ? update.version : "0.2.0";
+    setUpdate({ kind: "downloading", version, percent: null });
+    if (!inTauri) {
+      window.setTimeout(
+        () =>
+          setUpdate({
+            kind: "ready",
+            version,
+            closing: characters
+              .filter((c) => c.tier === "Active" || c.tier === "Warm")
+              .map((c) => c.name),
+          }),
+        800,
+      );
+      return;
+    }
+    void invoke("update_download")
+      .then(() =>
+        setUpdate({
+          kind: "ready",
+          version,
+          closing: charactersRef.current
+            .filter((c) => c.tier === "Active" || c.tier === "Warm")
+            .map((c) => c.name),
+        }),
+      )
+      .catch(() => setUpdate({ kind: "failed" }));
+  }, [update, characters]);
+  const updateRestart = useCallback(() => {
+    if (!inTauri) {
+      setUpdate({ kind: "idle" });
+      return;
+    }
+    void invoke("update_restart").catch(() => setUpdate({ kind: "failed" }));
+  }, []);
+  const installRuntime = useCallback(() => {
+    if (offline) {
+      setEdge({ kind: "runtime", state: "offline" });
+      return;
+    }
+    setEdge({ kind: "runtime", state: "installing" });
+    if (!inTauri) return;
+    void invoke("install_runtime")
+      .then(() => setEdge(null))
+      .catch((error: unknown) =>
+        setEdge({
+          kind: "runtime",
+          state: String(error).includes("offline") ? "offline" : "failed",
+        }),
+      );
+  }, [offline]);
+  const closeApp = useCallback(() => {
+    if (inTauri) void invoke("close_app").catch(() => {});
+    else setEdge(null);
+  }, []);
+  const filtered =
+    search.trim() === ""
+      ? characters
+      : characters.filter((c) =>
+          c.name.toLowerCase().includes(search.trim().toLowerCase()),
+        );
+
   return (
     <div className="flex h-full bg-chassis">
       <aside
@@ -636,6 +894,19 @@ export function App() {
           </span>
         </header>
         <div className="hairline-tapered mx-3" aria-hidden="true" />
+        <div className="shrink-0 px-[13px] pt-2">
+          <label className="sr-only" htmlFor="character-search">
+            Search Characters
+          </label>
+          <input
+            id="character-search"
+            type="search"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Search Characters"
+            className="chrome-input w-full px-3 py-1.5 text-ink1"
+          />
+        </div>
         {/* Roster scroll region only; the dock below stays fixed
             and never scrolls with the roster. */}
         <nav
@@ -650,18 +921,40 @@ export function App() {
               style={{
                 height: "18px",
                 top: "17px",
-                opacity: activeIndex >= 0 && !chromeView ? 1 : 0,
+                opacity:
+                  activeIndex >= 0 && !chromeView && search.trim() === ""
+                    ? 1
+                    : 0,
                 transform: `translateY(${Math.max(activeIndex, 0) * 52}px)`,
               }}
               aria-hidden="true"
             />
             {characters.length === 0 ? (
-              <p className="px-1 py-2 text-ink3">No characters yet</p>
+              <p className="px-1 py-2 text-ink3">
+                Selamat datang di Lobby. Tambahkan Character pertamamu untuk
+                mulai.
+              </p>
+            ) : filtered.length === 0 ? (
+              <div className="px-1 py-2">
+                <p className="text-ink3">
+                  Tidak ada Character cocok dengan &lsquo;{search.trim()}
+                  &rsquo;.
+                </p>
+                <button
+                  type="button"
+                  className="pressable mt-2 border border-transparent px-2 py-1 text-accent"
+                  style={{ borderRadius: "var(--r-sm)" }}
+                  onClick={() => setSearch("")}
+                >
+                  Bersihkan pencarian
+                </button>
+              </div>
             ) : (
-              characters.map((character) => (
+              filtered.map((character) => (
                 <CharacterRow
                   key={character.id}
                   character={character}
+                  waking={wakingId === character.id}
                   menuOpen={menu?.id === character.id}
                   menuUp={menu?.up ?? false}
                   onSelect={onSelect}
@@ -701,6 +994,7 @@ export function App() {
               style={{ borderRadius: "var(--r-md)" }}
               onClick={() => {
                 setConfirmation(null);
+                setEdge(null);
                 setView((v) => (v === target ? null : target));
               }}
             >
@@ -715,9 +1009,11 @@ export function App() {
               onClick={() => {
                 setView(null);
                 setConfirmation(null);
+                setEdge(null);
+                setWakingId(null);
               }}
             >
-              Back to account
+              Back to Character
             </button>
           ) : null}
           <p className="px-3 pt-1 font-mono text-[11px] text-ink4">
@@ -749,9 +1045,19 @@ export function App() {
             {/* Permanent info-bar reserve strip: always 32px, empty
                 state blends into the Paper B frame. WebView2 bounds
                 never change when a notice appears. One line, one
-                action. */}
+                action. Priority: fail-closed alert, network
+                offline, updater (only while its Settings surface
+                is closed, so one surface at a time), then routine
+                demotion notices. */}
             <div
-              className={`flex items-center gap-3 px-4 ${failClosed || notice ? "info-bar-notice" : ""}`}
+              className={`flex items-center gap-3 px-4 ${
+                failClosed ||
+                offline ||
+                notice ||
+                (view === null && update.kind !== "idle")
+                  ? "info-bar-notice"
+                  : ""
+              }`}
               style={{ height: "var(--infobar-h)" }}
               aria-live="polite"
             >
@@ -771,7 +1077,7 @@ export function App() {
                   </span>
                   <button
                     type="button"
-                    className="pressable shrink-0 border border-transparent px-2 py-0.5"
+                    className="info-bar-action pressable shrink-0 border border-transparent px-2 py-0.5"
                     style={{
                       borderRadius: "var(--r-sm)",
                       color: "var(--plum-dim)",
@@ -780,6 +1086,89 @@ export function App() {
                   >
                     Retry connection
                   </button>
+                </>
+              ) : offline ? (
+                <>
+                  <span
+                    className="inline-block h-[5px] w-[5px] shrink-0 rotate-45"
+                    style={{ background: "var(--plum-diamond)" }}
+                    aria-hidden="true"
+                  />
+                  <span
+                    className="min-w-0 flex-1 truncate"
+                    style={{ color: "var(--plum-ink)" }}
+                    role="alert"
+                  >
+                    Network offline · Sessions paused — direct traffic blocked
+                  </span>
+                  <button
+                    type="button"
+                    className="info-bar-action pressable shrink-0 border border-transparent px-2 py-0.5"
+                    style={{
+                      borderRadius: "var(--r-sm)",
+                      color: "var(--plum-dim)",
+                    }}
+                    onClick={() => setOffline(!navigator.onLine)}
+                  >
+                    Retry connection
+                  </button>
+                </>
+              ) : view === null && update.kind !== "idle" ? (
+                <>
+                  <span
+                    className="inline-block h-[5px] w-[5px] shrink-0 rotate-45"
+                    style={{ background: "var(--plum-diamond)" }}
+                    aria-hidden="true"
+                  />
+                  <span
+                    className="min-w-0 flex-1 truncate"
+                    style={{ color: "var(--plum-ink)" }}
+                  >
+                    {update.kind === "available"
+                      ? `Lobby ${update.version} tersedia.`
+                      : update.kind === "downloading"
+                        ? `Mengunduh Lobby ${update.version}${update.percent === null ? "…" : ` · ${update.percent}%`}`
+                        : update.kind === "ready"
+                          ? "Update siap. Restart Lobby untuk memasangnya."
+                          : "Update tidak terverifikasi — tidak dipasang."}
+                  </span>
+                  {update.kind === "available" ? (
+                    <button
+                      type="button"
+                      className="info-bar-action pressable shrink-0 border border-transparent px-2 py-0.5"
+                      style={{
+                        borderRadius: "var(--r-sm)",
+                        color: "var(--plum-dim)",
+                      }}
+                      onClick={updateDownload}
+                    >
+                      Unduh
+                    </button>
+                  ) : update.kind === "ready" ? (
+                    <button
+                      type="button"
+                      className="info-bar-action pressable shrink-0 border border-transparent px-2 py-0.5"
+                      style={{
+                        borderRadius: "var(--r-sm)",
+                        color: "var(--plum-dim)",
+                      }}
+                      onClick={updateRestart}
+                    >
+                      Restart sekarang
+                    </button>
+                  ) : update.kind === "failed" ? (
+                    <button
+                      type="button"
+                      className="info-bar-action pressable shrink-0 border border-transparent px-2 py-0.5"
+                      style={{
+                        borderRadius: "var(--r-sm)",
+                        color: "var(--plum-dim)",
+                      }}
+                      onClick={updateCheck}
+                    >
+                      Coba lagi
+                    </button>
+                  ) : null}
                 </>
               ) : notice ? (
                 <>
@@ -796,7 +1185,7 @@ export function App() {
                   </span>
                   <button
                     type="button"
-                    className="pressable shrink-0 border border-transparent px-2 py-0.5"
+                    className="info-bar-action pressable shrink-0 border border-transparent px-2 py-0.5"
                     style={{
                       borderRadius: "var(--r-sm)",
                       color: "var(--plum-dim)",
@@ -815,20 +1204,155 @@ export function App() {
                     confirmation={confirmation}
                     onCancel={() => setConfirmation(null)}
                   />
+                ) : edge?.kind === "runtime" ? (
+                  <RuntimeMissingView
+                    state={edge.state}
+                    onInstall={installRuntime}
+                    onClose={closeApp}
+                  />
+                ) : edge?.kind === "warm-cap" ? (
+                  <WarmCapView
+                    warm={characters
+                      .filter((c) => c.tier === "Warm")
+                      .map((c) => ({
+                        id: c.id,
+                        name: c.name,
+                        ramLabel: formatRam(c.ram_bytes),
+                      }))}
+                    targetName={
+                      characters.find((c) => c.id === edge.targetId)?.name ??
+                      "Character"
+                    }
+                    onSuspendThenWarm={(suspendId) => {
+                      setEdge(null);
+                      runActionConfirmed("suspend", suspendId);
+                      runActionConfirmed("warm", edge.targetId);
+                    }}
+                    onCancel={() => setEdge(null)}
+                  />
+                ) : edge?.kind === "kick" ? (
+                  <KickSlotView
+                    affected={[active?.name ?? "Research"]}
+                    activeConfig="Proton Free NL"
+                    newConfig={edge.pool}
+                    targetName={active?.name ?? "Research"}
+                    onConfirm={() => {
+                      setEdge(null);
+                      setNotice(`Slot Proton pindah ke ${edge.pool}`);
+                    }}
+                    onCancel={() => setEdge(null)}
+                  />
+                ) : edge?.kind === "external" ? (
+                  <ExternalLinkView
+                    characterName={edge.name}
+                    url={edge.url}
+                    onOpen={() => {
+                      if (inTauri) {
+                        void invoke("open_external", { url: edge.url }).catch(
+                          () => {},
+                        );
+                      }
+                      setEdge(null);
+                    }}
+                    onCopy={() => {
+                      void navigator.clipboard
+                        ?.writeText(edge.url)
+                        .catch(() => {});
+                      setEdge(null);
+                      setNotice("Tautan disalin");
+                    }}
+                    onCancel={() => setEdge(null)}
+                  />
+                ) : edge?.kind === "vault-export" ? (
+                  <VaultExportView
+                    onExport={() => {
+                      setEdge(null);
+                      setNotice("Vault diekspor: lobby-vault.json");
+                    }}
+                    onCancel={() => setEdge(null)}
+                  />
+                ) : edge?.kind === "vault-import" ? (
+                  <VaultImportView
+                    characterCount={characters.length}
+                    configCount={2}
+                    onConfirm={() => {
+                      // Section 3: one passphrase message, no
+                      // crypto detail; rate limit after three.
+                      const attempts = vaultAttempts + 1;
+                      setVaultAttempts(attempts);
+                      setVaultErrorSeed(
+                        attempts >= 3
+                          ? "Terlalu banyak percobaan. Tunggu sebentar, lalu coba lagi."
+                          : "Passphrase tidak membuka vault ini. Periksa lagi, atau pilih file lain.",
+                      );
+                      setEdge(null);
+                      setView("settings");
+                    }}
+                    onCancel={() => {
+                      setEdge(null);
+                      setView("settings");
+                    }}
+                  />
+                ) : edge?.kind === "wake-failed" ? (
+                  <WakeFailedView
+                    name={edge.name}
+                    onRetry={() => {
+                      setEdge(null);
+                      runAction("select", edge.id);
+                    }}
+                    onBack={() => setEdge(null)}
+                  />
+                ) : wakingId ? (
+                  <WakeView
+                    name={
+                      characters.find((c) => c.id === wakingId)?.name ??
+                      "Character"
+                    }
+                  />
+                ) : failClosed && view === null ? (
+                  <TunnelDroppedView
+                    name={failClosed.name}
+                    config="Proton Free NL"
+                    onRetry={retryFailClosed}
+                    onChooseConfig={() => setView("pools")}
+                    onCloseCharacter={() =>
+                      runActionConfirmed("discard", failClosed.id)
+                    }
+                  />
+                ) : characters.length === 0 && view === null ? (
+                  <EmptyRosterView
+                    onAdd={addCharacter}
+                    onPools={() => setView("pools")}
+                  />
                 ) : view === "settings" ? (
                   <SettingsView
                     cselectOpen={qa === "cselect"}
+                    vaultErrorSeed={vaultErrorSeed}
+                    vaultAttempts={vaultAttempts}
                     onConfirmVaultExport={() =>
-                      setConfirmation({
-                        title: "Export vault?",
-                        body: "An encrypted copy of the vault file is written where you choose. The current vault stays untouched.",
-                        confirmLabel: "Export vault",
-                        onConfirm: () => setConfirmation(null),
-                      })
+                      setEdge({ kind: "vault-export" })
                     }
+                    onConfirmVaultImport={() =>
+                      setEdge({ kind: "vault-import" })
+                    }
+                    update={update}
+                    onUpdateDownload={updateDownload}
+                    onUpdateLater={() => setUpdate({ kind: "idle" })}
+                    onUpdateRetry={updateCheck}
+                    onUpdateLog={() => setView("logs")}
+                    onUpdateRestart={updateRestart}
+                    onUpdateCheck={updateCheck}
                   />
                 ) : view === "pools" ? (
-                  <PoolsView />
+                  <PoolsView
+                    leakState={qa === "leak-failed" ? "failed" : "unverified"}
+                    onKickSlot={(pool) => setEdge({ kind: "kick", pool })}
+                    onSuspendActive={
+                      active
+                        ? () => runActionConfirmed("suspend", active.id)
+                        : null
+                    }
+                  />
                 ) : (
                   <LogsView long={qa === "overflow"} />
                 )}

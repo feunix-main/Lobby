@@ -1,5 +1,6 @@
 //! Lobby shell host (PR1 shell/airspace, PR2 roster + tier/RAM,
-//! PR3 chrome views, PR4 routing via lobby-netd).
+//! PR3 chrome views, PR4 routing via lobby-netd, PR5 edge
+//! states + minisign updater).
 //! Clean-room, MIT. Console subsystem kept in debug so CI captures
 //! cast evidence; release builds use the Windows subsystem.
 //!
@@ -652,6 +653,153 @@ fn poll_netd(app: &tauri::AppHandle) {
     }
 }
 
+/// Pending verified update between check and download/install.
+/// Minisign verification is mandatory inside tauri-plugin-updater:
+/// an unverified artifact errors here and is never installed, and
+/// there is no install-anyway path. The signing keypair is not
+/// generated or stored by Lobby code; `plugins.updater.pubkey`
+/// stays empty until Feunix provisions the key (see
+/// docs/pre-release-gates.md), so checks fail closed meanwhile.
+struct PendingUpdate(Mutex<Option<tauri_plugin_updater::Update>>);
+
+#[derive(serde::Serialize)]
+struct UpdateCheckDto {
+    version: Option<String>,
+}
+
+#[tauri::command]
+async fn update_check(
+    app: tauri::AppHandle,
+    pending: tauri::State<'_, PendingUpdate>,
+) -> Result<UpdateCheckDto, String> {
+    use tauri_plugin_updater::UpdaterExt;
+    let updater = app.updater().map_err(|e| e.to_string())?;
+    let update = updater.check().await.map_err(|e| e.to_string())?;
+    let version = update.as_ref().map(|u| u.version.clone());
+    *pending.0.lock().map_err(|_| "update state poisoned")? = update;
+    Ok(UpdateCheckDto { version })
+}
+
+#[tauri::command]
+async fn update_download(
+    app: tauri::AppHandle,
+    pending: tauri::State<'_, PendingUpdate>,
+) -> Result<(), String> {
+    let update = pending
+        .0
+        .lock()
+        .map_err(|_| "update state poisoned")?
+        .take()
+        .ok_or("no update has been checked")?;
+    let progress_app = app.clone();
+    let mut downloaded: u64 = 0;
+    update
+        .download_and_install(
+            move |chunk, total| {
+                downloaded += chunk as u64;
+                let percent = total
+                    .filter(|t| *t > 0)
+                    .map(|t| ((downloaded * 100) / t).min(100) as u32);
+                let _ =
+                    progress_app.emit("update-progress", serde_json::json!({ "percent": percent }));
+            },
+            || {},
+        )
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn update_restart(app: tauri::AppHandle) {
+    app.restart();
+}
+
+/// A2 confirmation accepted: open the link in the system browser,
+/// outside the Character session and route. Only http/https.
+#[tauri::command]
+async fn open_external(url: String) -> Result<(), String> {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err("only http and https links open externally".to_string());
+    }
+    #[cfg(windows)]
+    {
+        use windows::core::HSTRING;
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let result = unsafe {
+            ShellExecuteW(
+                None,
+                &HSTRING::from("open"),
+                &HSTRING::from(url.as_str()),
+                None,
+                None,
+                SW_SHOWNORMAL,
+            )
+        };
+        if result.0 as isize <= 32 {
+            return Err("system browser did not open".to_string());
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let opener = if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        std::process::Command::new(opener)
+            .arg(&url)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// A5 install action: fetch the Microsoft WebView2 Evergreen
+/// bootstrapper with the inbox curl and run it silently. The
+/// NSIS downloadBootstrapper remains the primary mechanism; this
+/// covers a host-reported missing runtime after install. A
+/// download failure reads as offline to the UI copy.
+#[tauri::command]
+async fn install_runtime() -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let target = std::env::temp_dir().join("MicrosoftEdgeWebview2Setup.exe");
+        let download = std::process::Command::new("curl.exe")
+            .args([
+                "-L",
+                "--fail",
+                "-o",
+                target.to_string_lossy().as_ref(),
+                "https://go.microsoft.com/fwlink/p/?LinkId=2124701",
+            ])
+            .status()
+            .map_err(|e| format!("offline: {e}"))?;
+        if !download.success() {
+            return Err("offline: bootstrapper download failed".to_string());
+        }
+        let install = std::process::Command::new(&target)
+            .args(["/silent", "/install"])
+            .status()
+            .map_err(|e| e.to_string())?;
+        if install.success() {
+            Ok(())
+        } else {
+            Err("WebView2 Runtime installer failed".to_string())
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        Err("WebView2 Runtime is Windows-only".to_string())
+    }
+}
+
+#[tauri::command]
+async fn close_app(app: tauri::AppHandle) {
+    app.exit(0);
+}
+
 fn main() {
     tauri::Builder::default()
         // Single-instance registered first (ADR-0001); focus manually.
@@ -661,18 +809,14 @@ fn main() {
                 let _ = window.set_focus();
             }
         }))
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let handle = app.handle().clone();
+            // First run / all Characters removed: the roster is
+            // honestly empty and the UI shows the empty-roster
+            // edge state (EDGE-STATES section 7); no seed
+            // Character is fabricated.
             let mut characters = load_characters(&handle);
-            if characters.is_empty() {
-                // First run: one character so the shell opens on an
-                // account, not a dead pane. Empty-state chrome is PR5.
-                characters.push(Character {
-                    id: "c-1".to_string(),
-                    name: "New character".to_string(),
-                    port: PORT_BASE,
-                });
-            }
             let mut roster = Roster::new();
             let mut next_id = 0u64;
             for c in &characters {
@@ -730,6 +874,7 @@ fn main() {
             };
             persist(&handle, &state);
             app.manage(Host(Mutex::new(state)));
+            app.manage(PendingUpdate(Mutex::new(None)));
             if let Some(window) = app.get_window("main") {
                 clamp_window(&window);
                 let w = window.clone();
@@ -751,7 +896,13 @@ fn main() {
             set_character_tier,
             remove_character,
             set_route,
-            retry_route
+            retry_route,
+            update_check,
+            update_download,
+            update_restart,
+            open_external,
+            install_runtime,
+            close_app
         ])
         .run(tauri::generate_context!())
         .expect("error while running Lobby");
