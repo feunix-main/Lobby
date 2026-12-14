@@ -158,6 +158,12 @@ jobs:
       - name: runtime smoke (cast evidence)
         shell: pwsh
         run: |
+          # PR5: first run is honestly empty (no seed Character),
+          # so seed a roster entry here to exercise the account
+          # webview cast evidence on the Active character.
+          $dataDir = Join-Path $env:APPDATA "asia.moderator.lobby"
+          New-Item -ItemType Directory -Force $dataDir | Out-Null
+          Set-Content -Path (Join-Path $dataDir "roster.json") -Value '[{"id":"c-1","name":"Research","port":23100}]' -Encoding utf8
           $exe = Get-ChildItem -Recurse target/release -Filter "lobby.exe" | Select-Object -First 1
           $p = Start-Process $exe.FullName -PassThru -RedirectStandardError lobby-stderr.log
           Start-Sleep -Seconds 20
