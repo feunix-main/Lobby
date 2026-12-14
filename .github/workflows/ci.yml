@@ -59,7 +59,13 @@ jobs:
           grep -q "Standby" ui/src/App.tsx
           grep -q "Tier .* Proton" ui/src/App.tsx
           grep -q "cselect" ui/src/chrome.tsx
-          grep -q "sonner" ui/src/App.tsx
+          # DESIGN.md section 4: zero notifications in the 272px
+          # sidebar. No notification library, component, or call may
+          # exist in UI source or manifests (comments included, so
+          # this cannot false-positive on prose).
+          ! grep -rniE "sonner|toaster|toast" ui/src ui/package.json ui/pnpm-lock.yaml
+          grep -q "info-bar-notice" ui/src/App.tsx
+          grep -q "inline-feedback" ui/src/chrome.tsx
       - name: lobby-core tests + clippy
         run: |
           cargo test -p lobby-core
@@ -132,9 +138,9 @@ jobs:
             # 100%: logical 1280x800 @DSF 1. 125%: logical 1024x640
             # @DSF 1.25 (physical 1280x800), proving the smaller
             # logical viewport Windows 125% scaling produces.
-            foreach ($shot in @(@("chrome-100.png", "1", "1280,800", "?qa=settings"), @("chrome-125.png", "1.25", "1024,640", "?qa=settings"), @("state-menu-notice.png", "1", "1280,800", "?qa=menu"), @("state-pools.png", "1", "1280,800", "?qa=pools"), @("state-logs.png", "1", "1280,800", "?qa=logs"))) {
+            foreach ($shot in @(@("chrome-100.png", "1", "1280,800", "?qa=settings"), @("chrome-125.png", "1.25", "1024,640", "?qa=settings"), @("state-menu-notice.png", "1", "1280,800", "?qa=menu"), @("state-pools.png", "1", "1280,800", "?qa=pools"), @("state-logs.png", "1", "1280,800", "?qa=logs"), @("state-cselect-open.png", "1", "1280,800", "?qa=cselect"), @("state-scrollbar-100.png", "1", "1280,800", "?qa=overflow"), @("state-scrollbar-125.png", "1.25", "1024,640", "?qa=overflow"), @("state-remove-confirm.png", "1", "1280,800", "?qa=remove"), @("state-export-confirm.png", "1", "1280,800", "?qa=export"))) {
               $profile = Join-Path $env:RUNNER_TEMP "edge-profile-$($shot[0])"
-              $args = @("--headless", "--disable-gpu", "--no-first-run", "--hide-scrollbars", "--user-data-dir=$profile", "--window-size=$($shot[2])", "--force-device-scale-factor=$($shot[1])", "--virtual-time-budget=5000", "--screenshot=$(Join-Path $PWD $shot[0])", "http://127.0.0.1:4173/$($shot[3])")
+              $args = @("--headless", "--disable-gpu", "--no-first-run", "--user-data-dir=$profile", "--window-size=$($shot[2])", "--force-device-scale-factor=$($shot[1])", "--virtual-time-budget=5000", "--screenshot=$(Join-Path $PWD $shot[0])", "http://127.0.0.1:4173/$($shot[3])")
               $proc = Start-Process $edge -ArgumentList $args -Wait -NoNewWindow -PassThru -RedirectStandardError "edge-$($shot[0]).log"
               Get-Content "edge-$($shot[0]).log" -ErrorAction SilentlyContinue
               if (-not (Test-Path $shot[0])) { throw "screenshot $($shot[0]) was not produced (edge exit $($proc.ExitCode))" }

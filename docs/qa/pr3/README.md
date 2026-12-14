@@ -5,10 +5,19 @@ Source of truth for Lux visual QA P0-P3 (no artifact auth needed).
 - chrome-100.png: Settings full-area, logical 1280x800, DSF 1.
 - chrome-125.png: Settings full-area, logical 1024x640, DSF 1.25
   (physical 1280x800).
-- state-menu-notice.png: dots-menu open plus demotion notice in the
-  permanent 32px info-bar strip (PR2 P2 state evidence).
+- state-menu-notice.png: dots-menu open plus demotion notice on the
+  Dyed Plum surface of the permanent 32px info-bar strip.
 - state-pools.png: Proxy Pools full-area, every pool Standby.
 - state-logs.png: Logs full-area.
+- state-cselect-open.png: .cselect open in Settings, selected option
+  with SAND wash and micro-diamond.
+- state-scrollbar-100.png: roster and Logs overflow at logical
+  1280x800, DSF 1, native scrollbars visible (track 8px sidebar,
+  9px Paper B, thumb visual 4px).
+- state-scrollbar-125.png: same overflow state, logical 1024x640,
+  DSF 1.25 (physical 1280x800).
+- state-remove-confirm.png: Remove Character full-area confirmation.
+- state-export-confirm.png: Export vault full-area confirmation.
 
 Method: Edge headless rendering the built UI on loopback in CI
 (windows-latest), browser-preview seed, same method as PR1/PR2.
