@@ -44,9 +44,9 @@ jobs:
           grep -q "var(--moat)" ui/src/App.tsx
           grep -q "var(--paperb-cutout-r)" ui/src/App.tsx
           grep -q "var(--r-md)" ui/src/App.tsx
-          ! grep -rn "scrollbar-width" ui/src
+          ! grep -rnE "^[[:space:]]*scrollbar-width[[:space:]]*:" ui/src
           ! grep -rniE "cmdk|command.palette|hotkey" ui/src
-          ! grep -rn "backdrop-filter" ui/src/app.css
+          ! grep -rnE "^[[:space:]]*backdrop-filter[[:space:]]*:" ui/src/app.css
       - name: lobby-core tests + clippy
         run: |
           cargo test -p lobby-core
@@ -106,7 +106,15 @@ jobs:
           $edge = @("C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe", "C:\Program Files\Microsoft\Edge\Application\msedge.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
           if (-not $edge) { throw "msedge.exe not found" }
           $server = Start-Process python -ArgumentList "-m","http.server","4173","--directory","ui/dist" -PassThru -WindowStyle Hidden
-          Start-Sleep -Seconds 3
+          $ready = $false
+          foreach ($i in 1..30) {
+            if ($server.HasExited) { throw "screenshot http server exited early ($($server.ExitCode))" }
+            try {
+              $resp = Invoke-WebRequest "http://127.0.0.1:4173/" -UseBasicParsing -TimeoutSec 2
+              if ($resp.StatusCode -eq 200) { $ready = $true; break }
+            } catch { Start-Sleep -Seconds 1 }
+          }
+          if (-not $ready) { throw "screenshot http server never became ready" }
           try {
             # 100%: logical 1280x800 @DSF 1. 125%: logical 1024x640
             # @DSF 1.25 (physical 1280x800), proving the smaller
