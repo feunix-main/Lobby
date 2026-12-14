@@ -1,7 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { memo, useCallback, useEffect, useRef, useState } from "react";
-import { Toaster } from "sonner";
 import {
   type ChromeView,
   type Confirmation,
@@ -19,8 +18,8 @@ import {
  * unchanged row objects keep identity on telemetry/switch).
  * Tier is always a text label, never color only. Latency is null
  * (Standby) until PR4 routing gives an active tunnel; no fake
- * numbers. Demotion notices use the info-bar strip: DESIGN.md
- * section 4 forbids toasts in the sidebar.
+ * numbers. Demotion notices use the Dyed Plum info-bar strip:
+ * DESIGN.md section 4 forbids notifications in the sidebar.
  * No keyboard shortcuts; native Tab/Enter/Escape only.
  */
 
@@ -208,9 +207,11 @@ const CharacterRow = memo(function CharacterRow({
 }: RowProps) {
   const { id, name, tier, ram_bytes, latency_ms } = character;
   // Two axes, never conflated (PR2 P2 note): memory tier first,
-  // Proton routing status second. Standby means zero traffic and
-  // latency null until PR4 gives an active tunnel.
-  const meta = `Tier ${tier} · Proton ${
+  // Proton routing status second. The row label stays short enough
+  // to read in full ("Active · Proton Standby"); the center keeps
+  // the full "Tier Active · Proton Standby" copy. Standby means
+  // zero traffic and latency null until PR4 gives an active tunnel.
+  const meta = `${tier} · Proton ${
     latency_ms === null ? "Standby" : `${latency_ms} ms`
   }`;
   const diamond =
@@ -357,20 +358,35 @@ const CharacterRow = memo(function CharacterRow({
   );
 });
 
+const OVERFLOW_SEED: Character[] = Array.from({ length: 20 }, (_, i) => ({
+  id: `c-overflow-${i + 1}`,
+  name: `Character ${i + 1}`,
+  tier: i === 0 ? "Active" : i < 3 ? "Warm" : "Discarded",
+  ram_bytes: i < 3 ? (412 - i * 100) * 1024 * 1024 : null,
+  latency_ms: null,
+  last_used: 20 - i,
+}));
+
 export function App() {
   const paperBRef = useRef<HTMLDivElement>(null);
   const seqRef = useRef(10);
-  const [characters, setCharacters] = useState<Character[]>(
-    inTauri ? [] : PREVIEW_SEED,
-  );
   const qa = new URLSearchParams(window.location.search).get("qa");
+  const [characters, setCharacters] = useState<Character[]>(
+    inTauri ? [] : qa === "overflow" ? OVERFLOW_SEED : PREVIEW_SEED,
+  );
   const [notice, setNotice] = useState<string | null>(
     qa === "menu" || qa === "notice"
       ? "Archive discarded to keep the 1 Active / 2 Warm limit"
       : null,
   );
   const [view, setView] = useState<ChromeView | null>(
-    qa === "settings" || qa === "pools" || qa === "logs" ? qa : null,
+    qa === "settings" || qa === "pools" || qa === "logs" || qa === "cselect"
+      ? qa === "cselect"
+        ? "settings"
+        : qa
+      : qa === "overflow"
+        ? "logs"
+        : null,
   );
   const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
   const chromeView = view !== null || confirmation !== null;
@@ -468,6 +484,29 @@ export function App() {
     },
     [applySnapshot],
   );
+
+  // Headless QA state shots (?qa=remove / ?qa=export): open the same
+  // full-area confirmations the real actions open.
+  useEffect(() => {
+    if (qa === "remove") {
+      setConfirmation({
+        title: "Remove Research?",
+        body: "The Character leaves the roster and its local session profile is deleted. This cannot be undone.",
+        confirmLabel: "Remove Character",
+        onConfirm: () => {
+          setConfirmation(null);
+          runActionConfirmed("remove", "c-1");
+        },
+      });
+    } else if (qa === "export") {
+      setConfirmation({
+        title: "Export vault?",
+        body: "An encrypted copy of the vault file is written where you choose. The current vault stays untouched.",
+        confirmLabel: "Export vault",
+        onConfirm: () => setConfirmation(null),
+      });
+    }
+  }, [qa, runActionConfirmed]);
 
   const runAction = useCallback(
     (action: TierAction, id: string) => {
@@ -588,20 +627,6 @@ export function App() {
         </div>
         <div className="hairline-tapered mx-3" aria-hidden="true" />
         <div className="relative flex shrink-0 flex-col gap-1 p-3">
-          {/* Toasts live inside the 272px sidebar, bottom-left,
-              one line, at most one action. */}
-          <Toaster
-            position="bottom-left"
-            visibleToasts={1}
-            toastOptions={{ className: "lobby-toast", duration: 4000 }}
-            style={
-              {
-                "--width": "248px",
-                left: "12px",
-                bottom: "12px",
-              } as React.CSSProperties
-            }
-          />
           {(
             [
               ["settings", "Settings"],
@@ -669,7 +694,7 @@ export function App() {
                 never change when a notice appears. One line, one
                 action. */}
             <div
-              className="flex items-center gap-3 px-4"
+              className={`flex items-center gap-3 px-4 ${notice ? "info-bar-notice" : ""}`}
               style={{ height: "var(--infobar-h)" }}
               aria-live="polite"
             >
@@ -709,6 +734,7 @@ export function App() {
                   />
                 ) : view === "settings" ? (
                   <SettingsView
+                    cselectOpen={qa === "cselect"}
                     onConfirmVaultExport={() =>
                       setConfirmation({
                         title: "Export vault?",
@@ -721,7 +747,7 @@ export function App() {
                 ) : view === "pools" ? (
                   <PoolsView />
                 ) : (
-                  <LogsView />
+                  <LogsView long={qa === "overflow"} />
                 )}
               </section>
             ) : (

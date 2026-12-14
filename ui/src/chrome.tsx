@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from "react";
-import { toast } from "sonner";
 
 /**
  * PR3 chrome views: Settings / Pools / Logs full-area tabs and
@@ -25,6 +24,7 @@ interface CSelectProps {
   value: string;
   options: CSelectOption[];
   onChange: (value: string) => void;
+  defaultOpen?: boolean;
 }
 
 /** Custom smoked stone-glass dropdown (DESIGN.md section 5):
@@ -32,11 +32,23 @@ interface CSelectProps {
  * to the trigger rect, selected option gets a SAND wash and a
  * right-aligned 5px micro-diamond, no checkmark. Native Tab /
  * Enter / Escape / Arrow keys only. */
-export function CSelect({ label, value, options, onChange }: CSelectProps) {
-  const [open, setOpen] = useState(false);
+export function CSelect({
+  label,
+  value,
+  options,
+  onChange,
+  defaultOpen = false,
+}: CSelectProps) {
+  const [open, setOpen] = useState(defaultOpen);
   const [rect, setRect] = useState<DOMRect | null>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const selected = options.find((o) => o.value === value) ?? options[0];
+
+  useEffect(() => {
+    if (defaultOpen && triggerRef.current)
+      setRect(triggerRef.current.getBoundingClientRect());
+    // Anchors the initially open popover (QA state shot).
+  }, [defaultOpen]);
 
   useEffect(() => {
     if (!open) return;
@@ -205,8 +217,10 @@ function Row({
 
 export function SettingsView({
   onConfirmVaultExport,
+  cselectOpen = false,
 }: {
   onConfirmVaultExport: () => void;
+  cselectOpen?: boolean;
 }) {
   const [idle, setIdle] = useState("discard");
   const [warmLimit, setWarmLimit] = useState("2");
@@ -215,10 +229,20 @@ export function SettingsView({
   const [passphrase, setPassphrase] = useState("");
   const [vaultError, setVaultError] = useState<string | null>(null);
 
+  // Routine feedback is an inline crossfade beside the action
+  // (DESIGN.md section 4): no notification in the 272px sidebar,
+  // at most one action, auto-recovering after 2.5 seconds. The
+  // generation token keeps a stale timer from clearing newer
+  // feedback.
+  const [saved, setSaved] = useState(false);
+  const savedGen = useRef(0);
   const save = () => {
-    toast("Settings saved", {
-      action: { label: "Undo", onClick: () => setIdle("discard") },
-    });
+    savedGen.current += 1;
+    const gen = savedGen.current;
+    setSaved(true);
+    window.setTimeout(() => {
+      if (savedGen.current === gen) setSaved(false);
+    }, 2500);
   };
 
   return (
@@ -237,6 +261,7 @@ export function SettingsView({
         >
           <CSelect
             label="Idle Characters"
+            defaultOpen={cselectOpen}
             value={idle}
             onChange={setIdle}
             options={[
@@ -324,7 +349,7 @@ export function SettingsView({
           {vaultError}
         </p>
       ) : null}
-      <div className="pt-6">
+      <div className="flex items-center gap-3 pt-6">
         <button
           type="button"
           className="chrome-button-primary pressable px-4 py-2"
@@ -332,6 +357,25 @@ export function SettingsView({
         >
           Save settings
         </button>
+        {saved ? (
+          <span
+            className="inline-feedback flex items-center gap-2"
+            aria-live="polite"
+          >
+            <span className="text-ink2">Settings saved</span>
+            <button
+              type="button"
+              className="pressable border border-transparent px-2 py-0.5 text-accent"
+              style={{ borderRadius: "var(--r-sm)" }}
+              onClick={() => {
+                setIdle("discard");
+                setSaved(false);
+              }}
+            >
+              Undo
+            </button>
+          </span>
+        ) : null}
       </div>
     </section>
   );
@@ -441,12 +485,13 @@ const LOG_SEED = [
   "chrome view opened, account webview hidden",
 ];
 
-export function LogsView() {
+export function LogsView({ long = false }: { long?: boolean }) {
   const [level, setLevel] = useState("all");
+  const seed = long
+    ? Array.from({ length: 60 }, (_, i) => LOG_SEED[i % LOG_SEED.length] ?? "")
+    : LOG_SEED;
   const lines =
-    level === "all"
-      ? LOG_SEED
-      : LOG_SEED.filter((line) => line.includes(level));
+    level === "all" ? seed : seed.filter((line) => line.includes(level));
   return (
     <section aria-label="Logs">
       <h1 className="heading-shadow text-[15px] font-semibold tracking-[-0.014em]">

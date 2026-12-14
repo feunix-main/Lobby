@@ -244,7 +244,7 @@ body::after {
   box-shadow: var(--shadow-menu);
 }
 
-/* PR3 chrome views: .cselect, switch, rows, buttons, toast.
+/* PR3 chrome views: .cselect, switch, rows, buttons.
    Smoked stone-glass, no backdrop-filter, tokens only. */
 .cselect-trigger {
   min-width: 220px;
@@ -340,21 +340,31 @@ body::after {
   border-radius: var(--r-md);
   box-shadow: var(--shadow-well);
 }
-/* Sonner toast confined to the sidebar: one line, one action. */
-[data-sonner-toast].lobby-toast {
-  background: var(--surface2);
-  border: 1px solid var(--line2);
-  border-radius: var(--r-md);
-  box-shadow: var(--shadow-menu);
-  color: var(--ink1);
-  font-family: var(--font);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+
+/* Dyed Plum info-bar alert (DESIGN.md section 4): the plum surface
+   enters first, text follows; empty strip blends into Paper B.
+   Colors derive from the plum tokens only. */
+.info-bar-notice {
+  background: color-mix(in srgb, var(--plum-diamond) 16%, var(--surface));
+  border-bottom: 1px solid color-mix(in srgb, var(--plum-dim) 32%, transparent);
+  animation: info-bar-surface 150ms var(--ease-out);
 }
-[data-sonner-toast].lobby-toast button {
-  background: transparent;
-  color: var(--accent);
-  border: 1px solid var(--line2);
-  border-radius: var(--r-sm);
+.info-bar-notice > * {
+  animation: info-bar-text 120ms var(--ease-out) 60ms both;
+}
+@keyframes info-bar-surface {
+  from {
+    opacity: 0;
+    transform: translateY(-3px);
+  }
+}
+@keyframes info-bar-text {
+  from {
+    opacity: 0;
+  }
+}
+
+/* Inline routine feedback crossfade (DESIGN.md section 4). */
+.inline-feedback {
+  animation: info-bar-text 120ms var(--ease-out);
 }
