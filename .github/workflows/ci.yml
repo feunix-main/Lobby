@@ -57,7 +57,9 @@ jobs:
           ! grep -rn "<select" ui/src
           grep -q "memo(function CharacterRow" ui/src/App.tsx
           grep -q "Standby" ui/src/App.tsx
-          grep -q "Tier .* Proton" ui/src/App.tsx
+          grep -q "Tier ${active.tier}" ui/src/App.tsx
+          grep -q "Proton Active Tunnel" ui/src/App.tsx
+          grep -q "Proton Standby" ui/src/App.tsx
           grep -q "cselect" ui/src/chrome.tsx
           # DESIGN.md section 4: zero notifications in the 272px
           # sidebar. No notification library, component, or call may
