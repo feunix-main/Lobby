@@ -1,0 +1,56 @@
+version: 2
+updates:
+  # Rust workspace (root Cargo.toml covers src-tauri + crates/lobby-core).
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    groups:
+      # COM coupling (ADR-0001): tauri, wry, webview2-com and windows
+      # must update atomically; a mismatch breaks COM cast() at runtime.
+      tauri-ecosystem:
+        patterns:
+          - "tauri"
+          - "tauri-*"
+          - "wry"
+          - "webview2-com"
+          - "windows"
+          - "windows-*"
+      cargo-minor-patch:
+        update-types:
+          - "minor"
+          - "patch"
+        exclude-patterns:
+          - "tauri"
+          - "tauri-*"
+          - "wry"
+          - "webview2-com"
+          - "windows"
+          - "windows-*"
+  - package-ecosystem: "gomod"
+    directory: "/netd"
+    schedule:
+      interval: "weekly"
+    groups:
+      gomod-minor-patch:
+        update-types:
+          - "minor"
+          - "patch"
+  - package-ecosystem: "npm"
+    directory: "/ui"
+    schedule:
+      interval: "weekly"
+    groups:
+      npm-minor-patch:
+        update-types:
+          - "minor"
+          - "patch"
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    groups:
+      actions-minor-patch:
+        update-types:
+          - "minor"
+          - "patch"
