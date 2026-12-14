@@ -1,17 +1,389 @@
 import { invoke } from "@tauri-apps/api/core";
-import { useEffect, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 
 /**
- * PR1 shell: fixed 272px sidebar, v31 concentric cutout/moat,
- * Paper B frame, permanent 32px info-bar reserve strip, square
- * HWND airspace inset, Frosted Smoked Stone-Glass material.
- * Placeholder rail content is PR1-only: roster/tier (PR2) and
- * chrome views (PR3) replace it; routing (PR4), edge states (PR5).
+ * PR2 roster + tier/RAM in-place, on the PR1 shell: fixed 272px
+ * sidebar, v31 concentric cutout/moat, Paper B frame, permanent
+ * 32px info-bar reserve strip, square HWND airspace inset.
+ * Rows mount once and update in place (memoized, stable keys,
+ * unchanged row objects keep identity on telemetry/switch).
+ * Tier is always a text label, never color only. Latency is null
+ * (Standby) until PR4 routing gives an active tunnel; no fake
+ * numbers. Demotion notices use the info-bar strip: DESIGN.md
+ * section 4 forbids toasts in the sidebar.
  * No keyboard shortcuts; native Tab/Enter/Escape only.
  */
+
+type Tier = "Active" | "Warm" | "Suspended" | "Discarded";
+
+interface Character {
+  id: string;
+  name: string;
+  tier: Tier;
+  ram_bytes: number | null;
+  latency_ms: number | null;
+  last_used: number;
+}
+
+interface RosterDto {
+  characters: Array<Omit<Character, "last_used">>;
+  notices: string[];
+}
+
+interface TelemetryDto {
+  readings: Array<Omit<Character, "last_used">>;
+}
+
+const inTauri = "__TAURI_INTERNALS__" in window;
+
+/** Browser-only preview seed (headless QA screenshots): shows every
+ * tier with sample RAM. Never rendered inside the Tauri host, where
+ * the roster comes from the backend snapshot. */
+const PREVIEW_SEED: Character[] = [
+  {
+    id: "c-1",
+    name: "Research",
+    tier: "Active",
+    ram_bytes: 412 * 1024 * 1024,
+    latency_ms: null,
+    last_used: 5,
+  },
+  {
+    id: "c-2",
+    name: "Design review",
+    tier: "Warm",
+    ram_bytes: 188 * 1024 * 1024,
+    latency_ms: null,
+    last_used: 4,
+  },
+  {
+    id: "c-3",
+    name: "Support inbox",
+    tier: "Warm",
+    ram_bytes: 164 * 1024 * 1024,
+    latency_ms: null,
+    last_used: 3,
+  },
+  {
+    id: "c-4",
+    name: "Archive",
+    tier: "Suspended",
+    ram_bytes: 231 * 1024 * 1024,
+    latency_ms: null,
+    last_used: 2,
+  },
+  {
+    id: "c-5",
+    name: "Old project with a long name",
+    tier: "Discarded",
+    ram_bytes: null,
+    latency_ms: null,
+    last_used: 1,
+  },
+];
+
+function formatRam(bytes: number | null): string {
+  if (bytes === null) return "—";
+  const mib = bytes / (1024 * 1024);
+  if (mib < 1024) return `${Math.round(mib)} MiB`;
+  return `${(mib / 1024).toFixed(2)} GiB`;
+}
+
+function monogram(name: string): string {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  const first = parts[0]?.charAt(0) ?? "N";
+  const second = parts[1]?.charAt(0) ?? "";
+  return (first + second).toUpperCase();
+}
+
+/** Merge a backend snapshot into current rows, preserving object
+ * identity for unchanged rows so memoized rows do not re-render. */
+function mergeRows(
+  prev: Character[],
+  next: RosterDto["characters"],
+): Character[] {
+  return next.map((incoming) => {
+    const existing = prev.find((c) => c.id === incoming.id);
+    if (
+      existing &&
+      existing.name === incoming.name &&
+      existing.tier === incoming.tier &&
+      existing.ram_bytes === incoming.ram_bytes &&
+      existing.latency_ms === incoming.latency_ms
+    ) {
+      return existing;
+    }
+    return { ...incoming, last_used: existing?.last_used ?? 0 };
+  });
+}
+
+type TierAction = "select" | "warm" | "suspend" | "discard" | "remove";
+
+/** Preview-only mirror of the lobby-core cap rules, so the browser
+ * preview behaves like the host (1 Active, max 2 Warm, LRU warm
+ * demoted to Discarded with a notice). The host is authoritative
+ * inside Tauri. */
+function previewTransition(
+  chars: Character[],
+  action: TierAction,
+  id: string,
+  seq: number,
+): { chars: Character[]; notice: string | null } {
+  let notice: string | null = null;
+  let next = chars.map((c) => ({ ...c }));
+  const target = next.find((c) => c.id === id);
+  if (!target) return { chars, notice };
+  if (action === "remove") {
+    const wasActive = target.tier === "Active";
+    next = next.filter((c) => c.id !== id);
+    if (wasActive) {
+      const promote = next
+        .filter((c) => c.tier === "Warm" || c.tier === "Suspended")
+        .sort((a, b) => b.last_used - a.last_used)[0];
+      if (promote) promote.tier = "Active";
+    }
+    return { chars: next, notice };
+  }
+  if (action === "select") {
+    for (const c of next)
+      if (c.tier === "Active" && c.id !== id) c.tier = "Warm";
+    target.tier = "Active";
+    target.last_used = seq;
+  } else if (action === "warm" && target.tier !== "Active") {
+    target.tier = "Warm";
+    target.last_used = seq;
+  } else if (action === "suspend" && target.tier === "Warm") {
+    target.tier = "Suspended";
+  } else if (action === "discard") {
+    const wasActive = target.tier === "Active";
+    target.tier = "Discarded";
+    target.ram_bytes = null;
+    if (wasActive) {
+      const promote = next
+        .filter((c) => c.tier === "Warm" || c.tier === "Suspended")
+        .sort((a, b) => b.last_used - a.last_used)[0];
+      if (promote) promote.tier = "Active";
+    }
+  }
+  let warm = next.filter((c) => c.tier === "Warm");
+  while (warm.length > 2) {
+    const lru = warm
+      .filter((c) => c.id !== id)
+      .sort((a, b) => a.last_used - b.last_used)[0];
+    if (!lru) break;
+    lru.tier = "Discarded";
+    lru.ram_bytes = null;
+    notice = `${lru.name} discarded to keep the 1 Active / 2 Warm limit`;
+    warm = next.filter((c) => c.tier === "Warm");
+  }
+  return { chars: next, notice };
+}
+
+interface RowProps {
+  character: Character;
+  menuOpen: boolean;
+  menuUp: boolean;
+  onSelect: (id: string) => void;
+  onMenu: (id: string, up: boolean) => void;
+  onAction: (action: TierAction, id: string) => void;
+}
+
+const CharacterRow = memo(function CharacterRow({
+  character,
+  menuOpen,
+  menuUp,
+  onSelect,
+  onMenu,
+  onAction,
+}: RowProps) {
+  const { id, name, tier, ram_bytes, latency_ms } = character;
+  const meta =
+    tier === "Active"
+      ? `Active · ${latency_ms === null ? "Standby" : `${latency_ms} ms`}`
+      : tier;
+  const diamond =
+    tier === "Active"
+      ? "bg-emerald border-emerald"
+      : tier === "Warm"
+        ? "border-accent"
+        : tier === "Suspended"
+          ? "border-ink4"
+          : "border-crimson";
+  const menuItem =
+    "block w-full px-3 py-1.5 text-left text-ink2 transition-colors duration-150 hover:bg-hover hover:text-ink1 disabled:opacity-32";
+  return (
+    <div
+      className={`char-row group relative flex items-center ${menuOpen ? "menu-open" : ""}`}
+      style={{ height: "var(--char-row-h)", borderRadius: "var(--r-md)" }}
+    >
+      <button
+        type="button"
+        className="flex min-w-0 flex-1 items-center gap-2.5 px-2 text-left"
+        style={{ height: "var(--char-row-h)" }}
+        onClick={() => onSelect(id)}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          onMenu(id, e.clientY > window.innerHeight - 240);
+        }}
+        aria-current={tier === "Active" ? "true" : undefined}
+      >
+        <span
+          className={`avatar-tile flex shrink-0 items-center justify-center text-[11px] font-semibold ${
+            tier === "Active"
+              ? "bg-accent text-accent-ink"
+              : "bg-surface text-ink2"
+          }`}
+          aria-hidden="true"
+        >
+          {monogram(name)}
+        </span>
+        <span className="min-w-0 flex-1">
+          <span
+            className={`flex items-center gap-1.5 truncate ${
+              tier === "Active"
+                ? "heading-shadow font-semibold text-ink1"
+                : "text-ink2"
+            }`}
+            title={name}
+          >
+            <span
+              className={`inline-block h-[5px] w-[5px] shrink-0 rotate-45 border ${diamond}`}
+              aria-hidden="true"
+            />
+            <span className="truncate">{name}</span>
+          </span>
+          <span className="block truncate pl-[11px] text-[11px] text-ink4">
+            {meta}
+          </span>
+        </span>
+      </button>
+      <span className="relative flex w-[68px] shrink-0 items-center justify-end pr-2">
+        <span className="ram font-mono text-[11px] text-ink3">
+          {formatRam(ram_bytes)}
+        </span>
+        <button
+          type="button"
+          className="dots pressable absolute right-1 flex h-6 w-6 items-center justify-center border border-transparent text-ink3 hover:text-ink1"
+          style={{ borderRadius: "var(--r-sm)" }}
+          aria-label={`Actions for ${name}`}
+          aria-haspopup="menu"
+          aria-expanded={menuOpen}
+          onClick={(e) =>
+            onMenu(
+              id,
+              e.currentTarget.getBoundingClientRect().bottom >
+                window.innerHeight - 240,
+            )
+          }
+        >
+          <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
+            <circle cx="3" cy="8" r="1.3" fill="currentColor" />
+            <circle cx="8" cy="8" r="1.3" fill="currentColor" />
+            <circle cx="13" cy="8" r="1.3" fill="currentColor" />
+          </svg>
+        </button>
+      </span>
+      {menuOpen ? (
+        <div
+          role="menu"
+          aria-label={`Actions for ${name}`}
+          className="roster-menu absolute right-0 z-40 w-[184px] py-1"
+          style={{
+            borderRadius: "var(--r-md)",
+            ...(menuUp
+              ? { bottom: "calc(100% - 6px)" }
+              : { top: "calc(100% - 6px)" }),
+          }}
+        >
+          <button
+            type="button"
+            role="menuitem"
+            className={menuItem}
+            disabled={tier === "Active"}
+            onClick={() => onAction("select", id)}
+          >
+            Open
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className={menuItem}
+            disabled={tier === "Active" || tier === "Warm"}
+            onClick={() => onAction("warm", id)}
+          >
+            Keep warm
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className={menuItem}
+            disabled={tier !== "Warm"}
+            onClick={() => onAction("suspend", id)}
+          >
+            Suspend
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className={menuItem}
+            disabled={tier === "Discarded"}
+            onClick={() => onAction("discard", id)}
+          >
+            Discard
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className={menuItem}
+            onClick={() => onAction("remove", id)}
+          >
+            Remove
+          </button>
+        </div>
+      ) : null}
+    </div>
+  );
+});
+
 export function App() {
   const paperBRef = useRef<HTMLDivElement>(null);
+  const seqRef = useRef(10);
+  const [characters, setCharacters] = useState<Character[]>(
+    inTauri ? [] : PREVIEW_SEED,
+  );
+  const [notice, setNotice] = useState<string | null>(null);
   const [chromeView, setChromeView] = useState(false);
+  const [menu, setMenu] = useState<{ id: string; up: boolean } | null>(null);
+
+  const applySnapshot = useCallback((dto: RosterDto) => {
+    setCharacters((prev) => mergeRows(prev, dto.characters));
+    if (dto.notices.length > 0) setNotice(dto.notices[0] ?? null);
+  }, []);
+
+  useEffect(() => {
+    if (!inTauri) return;
+    void invoke<RosterDto>("roster_snapshot")
+      .then(applySnapshot)
+      .catch(() => {});
+    const unlisteners = [
+      listen<TelemetryDto>("telemetry", (event) => {
+        setCharacters((prev) =>
+          mergeRows(
+            prev,
+            prev.map((c) => {
+              const reading = event.payload.readings.find((r) => r.id === c.id);
+              return reading ?? c;
+            }),
+          ),
+        );
+      }),
+      listen<RosterDto>("roster", (event) => applySnapshot(event.payload)),
+    ];
+    return () => {
+      for (const p of unlisteners) void p.then((unlisten) => unlisten());
+    };
+  }, [applySnapshot]);
 
   useEffect(() => {
     const el = paperBRef.current;
@@ -35,6 +407,85 @@ export function App() {
     };
   }, [chromeView]);
 
+  useEffect(() => {
+    if (!menu) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMenu(null);
+    };
+    const onPointer = (e: PointerEvent) => {
+      if (!(e.target as HTMLElement).closest(".roster-menu, .dots"))
+        setMenu(null);
+    };
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("pointerdown", onPointer);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("pointerdown", onPointer);
+    };
+  }, [menu]);
+
+  const runAction = useCallback(
+    (action: TierAction, id: string) => {
+      setMenu(null);
+      if (!inTauri) {
+        seqRef.current += 1;
+        const seq = seqRef.current;
+        setCharacters((prev) => {
+          const result = previewTransition(prev, action, id, seq);
+          if (result.notice) setNotice(result.notice);
+          return result.chars;
+        });
+        return;
+      }
+      const call =
+        action === "select"
+          ? invoke<RosterDto>("select_character", { id })
+          : action === "remove"
+            ? invoke<RosterDto>("remove_character", { id })
+            : invoke<RosterDto>("set_character_tier", { id, action });
+      void call.then(applySnapshot).catch(() => {});
+    },
+    [applySnapshot],
+  );
+
+  const onSelect = useCallback(
+    (id: string) => runAction("select", id),
+    [runAction],
+  );
+  const onMenu = useCallback((id: string, up: boolean) => {
+    setMenu((prev) => (prev?.id === id ? null : { id, up }));
+  }, []);
+
+  const addCharacter = useCallback(() => {
+    setMenu(null);
+    if (!inTauri) {
+      seqRef.current += 1;
+      const seq = seqRef.current;
+      const id = `c-preview-${seq}`;
+      setCharacters((prev) => {
+        const added: Character = {
+          id,
+          name: "New character",
+          tier: "Discarded",
+          ram_bytes: null,
+          latency_ms: null,
+          last_used: seq,
+        };
+        const result = previewTransition([...prev, added], "select", id, seq);
+        if (result.notice) setNotice(result.notice);
+        return result.chars;
+      });
+      return;
+    }
+    void invoke<RosterDto>("add_character", { name: "New character" })
+      .then(applySnapshot)
+      .catch(() => {});
+  }, [applySnapshot]);
+
+  const activeIndex = characters.findIndex((c) => c.tier === "Active");
+  const active = activeIndex >= 0 ? characters[activeIndex] : undefined;
+  const warmCount = characters.filter((c) => c.tier === "Warm").length;
+
   return (
     <div className="flex h-full bg-chassis">
       <aside
@@ -50,11 +501,49 @@ export function App() {
         {/* Roster scroll region only; the dock below stays fixed
             and never scrolls with the roster. */}
         <nav
-          className="scroll-sidebar min-h-0 flex-1 overflow-y-auto px-3 py-1"
+          className="scroll-sidebar min-h-0 flex-1 overflow-y-auto py-1"
+          style={{ paddingInline: "13px" }}
           aria-label="Characters"
         >
-          <p className="px-1 py-2 text-ink3">No characters yet</p>
+          <div className="relative">
+            {/* One sliding accent bar, 2x18px, hidden in chrome views. */}
+            <span
+              className="accent-bar absolute left-[-7px] w-[2px] bg-accent"
+              style={{
+                height: "18px",
+                top: "17px",
+                opacity: activeIndex >= 0 && !chromeView ? 1 : 0,
+                transform: `translateY(${Math.max(activeIndex, 0) * 52}px)`,
+              }}
+              aria-hidden="true"
+            />
+            {characters.length === 0 ? (
+              <p className="px-1 py-2 text-ink3">No characters yet</p>
+            ) : (
+              characters.map((character) => (
+                <CharacterRow
+                  key={character.id}
+                  character={character}
+                  menuOpen={menu?.id === character.id}
+                  menuUp={menu?.up ?? false}
+                  onSelect={onSelect}
+                  onMenu={onMenu}
+                  onAction={runAction}
+                />
+              ))
+            )}
+          </div>
         </nav>
+        <div className="shrink-0 px-[13px] pb-1">
+          <button
+            type="button"
+            className="pressable w-full border border-transparent px-3 py-2 text-left text-ink2 transition-colors duration-150 hover:bg-hover hover:text-ink1"
+            style={{ borderRadius: "var(--r-md)" }}
+            onClick={addCharacter}
+          >
+            + New Character
+          </button>
+        </div>
         <div className="hairline-tapered mx-3" aria-hidden="true" />
         <div className="flex shrink-0 flex-col gap-1 p-3">
           <button
@@ -65,7 +554,9 @@ export function App() {
           >
             {chromeView ? "Back to account" : "Settings"}
           </button>
-          <p className="px-3 pt-1 font-mono text-[11px] text-ink4">1A / 2W</p>
+          <p className="px-3 pt-1 font-mono text-[11px] text-ink4">
+            {active ? 1 : 0}A / {warmCount}W
+          </p>
         </div>
       </aside>
 
@@ -91,12 +582,40 @@ export function App() {
           >
             {/* Permanent info-bar reserve strip: always 32px, empty
                 state blends into the Paper B frame. WebView2 bounds
-                never change when an alert appears. */}
+                never change when a notice appears. One line, one
+                action. */}
             <div
-              className="flex items-center px-4"
+              className="flex items-center gap-3 px-4"
               style={{ height: "var(--infobar-h)" }}
               aria-live="polite"
-            />
+            >
+              {notice ? (
+                <>
+                  <span
+                    className="inline-block h-[5px] w-[5px] shrink-0 rotate-45"
+                    style={{ background: "var(--plum-diamond)" }}
+                    aria-hidden="true"
+                  />
+                  <span
+                    className="min-w-0 flex-1 truncate"
+                    style={{ color: "var(--plum-ink)" }}
+                  >
+                    {notice}
+                  </span>
+                  <button
+                    type="button"
+                    className="pressable shrink-0 border border-transparent px-2 py-0.5"
+                    style={{
+                      borderRadius: "var(--r-sm)",
+                      color: "var(--plum-dim)",
+                    }}
+                    onClick={() => setNotice(null)}
+                  >
+                    Dismiss
+                  </button>
+                </>
+              ) : null}
+            </div>
             {chromeView ? (
               <section className="scroll-paper mx-auto h-[calc(100%-var(--infobar-h))] max-w-[var(--content-max-w)] overflow-y-auto px-6 py-4">
                 <h1 className="heading-shadow text-[15px] font-semibold tracking-[-0.014em]">
@@ -107,7 +626,20 @@ export function App() {
                   resized.
                 </p>
               </section>
-            ) : null}
+            ) : (
+              /* Behind the account HWND in the host; visible only in
+                 browser preview or before the webview is created. */
+              <section className="flex h-[calc(100%-var(--infobar-h))] flex-col items-center justify-center gap-1 px-6 text-center">
+                <p className="heading-shadow text-[15px] font-semibold tracking-[-0.014em] text-ink1">
+                  {active ? active.name : "No character selected"}
+                </p>
+                <p className="text-ink4">
+                  {active
+                    ? `${active.tier} · ${active.latency_ms === null ? "Standby" : `${active.latency_ms} ms`}`
+                    : "Add a character to begin"}
+                </p>
+              </section>
+            )}
           </div>
         </div>
       </main>

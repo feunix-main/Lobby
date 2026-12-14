@@ -1,14 +1,21 @@
 name: spike01-windows
 on:
   workflow_dispatch:
+  # No path filter on pull_request: spike-windows is a required
+  # check; path filtering would deadlock PRs that do not touch
+  # spike01/.
+  pull_request:
   push:
+    # main only: branch pushes are already covered by the
+    # pull_request run, avoiding duplicate check runs per commit.
+    branches: ["main"]
     paths:
       - "spike01/**"
       - ".github/workflows/spike01-windows.yml"
 permissions:
   contents: read
 jobs:
-  windows:
+  spike-windows:
     runs-on: windows-latest
     timeout-minutes: 45
     steps:

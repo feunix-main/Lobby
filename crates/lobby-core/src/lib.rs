@@ -1,5 +1,9 @@
 //! Pure Lobby geometry and lifecycle rules. No Tauri types (ADR-0001).
 
+pub mod tier;
+
+pub use tier::{Roster, Tier, Transition};
+
 /// Fixed sidebar width, logical px (DESIGN.md v7.0.1).
 pub const SIDEBAR_W: f64 = 272.0;
 /// Permanent info-bar reserve strip height, logical px.
@@ -40,9 +44,18 @@ pub fn airspace_rect(paper_b: Rect) -> Rect {
 pub fn clamp_to_work_area(window: Rect, work: Rect) -> Rect {
     let width = window.width.min(work.width).max(0.0);
     let height = window.height.min(work.height).max(0.0);
-    let x = window.x.clamp(work.x, (work.x + work.width - width).max(work.x));
-    let y = window.y.clamp(work.y, (work.y + work.height - height).max(work.y));
-    Rect { x, y, width, height }
+    let x = window
+        .x
+        .clamp(work.x, (work.x + work.width - width).max(work.x));
+    let y = window
+        .y
+        .clamp(work.y, (work.y + work.height - height).max(work.y));
+    Rect {
+        x,
+        y,
+        width,
+        height,
+    }
 }
 
 /// Edge-snap a logical coordinate to the physical pixel grid at the
@@ -60,7 +73,12 @@ mod tests {
 
     #[test]
     fn airspace_inset_below_infobar() {
-        let r = airspace_rect(Rect { x: 272.0, y: 0.0, width: 1008.0, height: 800.0 });
+        let r = airspace_rect(Rect {
+            x: 272.0,
+            y: 0.0,
+            width: 1008.0,
+            height: 800.0,
+        });
         assert_eq!(r.x, 277.0);
         assert_eq!(r.y, 37.0);
         assert_eq!(r.width, 998.0);
@@ -69,14 +87,37 @@ mod tests {
 
     #[test]
     fn clamp_shrinks_and_repositions() {
-        let work = Rect { x: 0.0, y: 0.0, width: 1280.0, height: 720.0 };
+        let work = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 1280.0,
+            height: 720.0,
+        };
         let r = clamp_to_work_area(
-            Rect { x: 900.0, y: 500.0, width: 1280.0, height: 800.0 },
+            Rect {
+                x: 900.0,
+                y: 500.0,
+                width: 1280.0,
+                height: 800.0,
+            },
             work,
         );
-        assert_eq!(r, Rect { x: 0.0, y: 0.0, width: 1280.0, height: 720.0 });
+        assert_eq!(
+            r,
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 1280.0,
+                height: 720.0
+            }
+        );
         let r = clamp_to_work_area(
-            Rect { x: -50.0, y: 700.0, width: 800.0, height: 600.0 },
+            Rect {
+                x: -50.0,
+                y: 700.0,
+                width: 800.0,
+                height: 600.0,
+            },
             work,
         );
         assert_eq!(r.x, 0.0);
