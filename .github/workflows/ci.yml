@@ -172,11 +172,33 @@ jobs:
           Set-Content -Path (Join-Path $dataDir "roster.json") -Value '[{"id":"c-1","name":"Research","port":23100}]' -Encoding utf8
           $exe = Get-ChildItem -Recurse target/release -Filter "lobby.exe" | Select-Object -First 1
           $p = Start-Process $exe.FullName -PassThru -RedirectStandardError lobby-stderr.log
-          Start-Sleep -Seconds 20
-          if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force }
+          # Poll for cast evidence instead of a fixed sleep: on a slow
+          # runner, first WebView2 startup can exceed 20s (main run
+          # 49356612252 attempt 1: stderr still empty at 20s, while the
+          # identical tree was green on the PR5 head and on PR #12).
+          # The gate is unchanged: both casts must be evidenced, and
+          # an early exit fails fast with its exit code.
+          function Read-SharedLog($path) {
+            try {
+              $fs = [System.IO.File]::Open($path, "Open", "Read", "ReadWrite")
+              $sr = New-Object System.IO.StreamReader($fs)
+              try { return $sr.ReadToEnd() } finally { $sr.Dispose() }
+            } catch { return "" }
+          }
+          $deadline = (Get-Date).AddSeconds(90)
+          $evidenced = $false
+          while ((Get-Date) -lt $deadline) {
+            if ($p.HasExited) { break }
+            $log = Read-SharedLog "lobby-stderr.log"
+            if ($log -match "cast ICoreWebView2_3 ok" -and $log -match "cast ICoreWebView2_19 ok") { $evidenced = $true; break }
+            Start-Sleep -Seconds 2
+          }
+          $exitedEarly = $p.HasExited -and -not $evidenced
+          if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force; $p.WaitForExit() }
           Get-Content lobby-stderr.log
-          if (-not (Select-String -Path lobby-stderr.log -Pattern "cast ICoreWebView2_3 ok")) { throw "ICoreWebView2_3 cast not evidenced" }
-          if (-not (Select-String -Path lobby-stderr.log -Pattern "cast ICoreWebView2_19 ok")) { throw "ICoreWebView2_19 cast not evidenced" }
+          if ($exitedEarly) { throw "lobby.exe exited early (code $($p.ExitCode)) before cast evidence" }
+          if (-not (Select-String -Path lobby-stderr.log -Pattern "cast ICoreWebView2_3 ok")) { throw "ICoreWebView2_3 cast not evidenced within 90s" }
+          if (-not (Select-String -Path lobby-stderr.log -Pattern "cast ICoreWebView2_19 ok")) { throw "ICoreWebView2_19 cast not evidenced within 90s" }
       - name: edge-state screenshots 100% and 125% plus state shots (Edge headless, built UI)
         shell: pwsh
         run: |
