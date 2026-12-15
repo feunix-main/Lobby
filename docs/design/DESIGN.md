@@ -75,7 +75,7 @@ nilai = ubah `tokens.css` + dokumen ini di sesi yang sama.
   `#DFC8C9/#B49799/#C87D82`. Shadow selalu `rgba(4,3,2)`, tidak pernah
   `rgba(0,0,0)`. Rim-light tiga tier saja (`.04/.075/.11`).
 - Material Frosted Smoked Stone-Glass: veil grain batu matte 128px
-  (`body::after`, z-index 50, `pointer-events:none`, opacity 0.056,
+  (`body::after`, z-index 50, `pointer-events:none`, opacity 1.00,
   nol double-stacking), sheen diagonal + rim refraksi atas/kiri di
   Paper A/B/menu, nol `backdrop-filter`. Tepat 2 hairline sidebar
   tapered polos. `::selection` dan `:focus-visible` SAND, nol biru
