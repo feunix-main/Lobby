@@ -122,7 +122,7 @@ body::after {
   pointer-events: none;
   background-image: var(--grain);
   background-size: 128px 128px;
-  opacity: 0.056;
+  opacity: 1;
 }
 
 /* Diagonal sheen + top/left refraction rim on Paper B. */
