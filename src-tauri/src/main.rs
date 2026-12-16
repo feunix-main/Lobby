@@ -110,7 +110,7 @@ struct CharacterDto {
 struct RosterDto {
     characters: Vec<CharacterDto>,
     /// Human-readable demotion notices; a Warm-cap demotion is
-    /// notified in the info-bar strip, never silent.
+    /// notified in the top Page A band, never silent.
     notices: Vec<String>,
 }
 
@@ -1076,7 +1076,7 @@ async fn set_route(
     apply_route(&host, &id, &route, seq)
 }
 
-/// Explicit user retry from the fail-closed info-bar alert: the
+/// Explicit user retry from the fail-closed alert in the top Page A band: the
 /// only path that re-installs a route after a drop. There is no
 /// silent auto-reconnect. A retry is a fresh intent, so it takes
 /// a new sequence.
@@ -1103,8 +1103,8 @@ struct PaperB {
     height: f64,
 }
 
-/// UI reports the Paper B frame rect (logical px); account HWNDs
-/// are inset square inside it, below the info-bar reserve strip.
+/// UI reports the Page B frame rect (logical px); account HWNDs
+/// are inset square inside it, flush with Page B on every side.
 /// The Active character is visible unless a chrome view covers the
 /// airspace; Warm/Suspended stay hidden at the same bounds.
 #[tauri::command]

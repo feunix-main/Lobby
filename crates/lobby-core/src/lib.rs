@@ -7,8 +7,20 @@ pub use tier::{Roster, Tier, Transition};
 
 /// Fixed sidebar width, logical px (DESIGN.md v7.0.1).
 pub const SIDEBAR_W: f64 = 272.0;
-/// Permanent info-bar reserve strip height, logical px.
-pub const INFOBAR_H: f64 = 32.0;
+/// Page B top/bottom cut, logical px. The former 32px info-bar
+/// reserve strip inside Page B is split equally: Page B is cut
+/// 16px at the top and 16px at the bottom, so the account web
+/// keeps its exact size and sits flush inside Page B while the
+/// celah to Page A widens equally above and below (Feunix
+/// design, 2026-12-16).
+pub const PAGE_B_CUT_H: f64 = 16.0;
+/// Page A band height above and below Page B, logical px: the
+/// former 10px outer breathing plus the 16px Page B cut. The
+/// top band holds notifications/warnings, the bottom band calm
+/// permanent status; neither ever moves the web.
+pub const PAGE_A_BAND_H: f64 = 26.0;
+/// Outer breathing on the right of Page B, logical px.
+pub const OUTER_BREATHING_W: f64 = 10.0;
 /// Moat width around Paper B, logical px.
 pub const MOAT_W: f64 = 5.0;
 /// Square HWND inset inside the Paper B frame, logical px.
@@ -23,17 +35,32 @@ pub struct Rect {
     pub height: f64,
 }
 
-/// Airspace rect for the account child webview inside the Paper B frame.
-/// `paper_b` is the frame rect in logical px relative to the window.
-/// The HWND stays square, inset by HWND_FRAME_INSET on every side,
-/// below the permanent info-bar reserve strip.
+/// Page B frame rect inside the main area (the window area right
+/// of the sidebar), logical px. The celah to Page A is MOAT_W on
+/// the left, MOAT_W plus outer breathing on the right, and the
+/// Page A band plus MOAT_W at the top and bottom, equal on both.
+pub fn page_b_rect(main: Rect) -> Rect {
+    Rect {
+        x: main.x + MOAT_W,
+        y: main.y + PAGE_A_BAND_H + MOAT_W,
+        width: (main.width - MOAT_W * 2.0 - OUTER_BREATHING_W).max(0.0),
+        height: (main.height - (PAGE_A_BAND_H + MOAT_W) * 2.0).max(0.0),
+    }
+}
+
+/// Airspace rect for the account child webview inside Page B.
+/// `paper_b` is the frame rect in logical px relative to the
+/// window. The HWND stays square, inset by HWND_FRAME_INSET on
+/// every side, flush with Page B: no reserve strip remains
+/// inside Page B, so for the same window the web height equals
+/// the pre-cut height and only its center moves.
 pub fn airspace_rect(paper_b: Rect) -> Rect {
     let inset = HWND_FRAME_INSET;
     Rect {
         x: paper_b.x + inset,
-        y: paper_b.y + INFOBAR_H + inset,
+        y: paper_b.y + inset,
         width: (paper_b.width - inset * 2.0).max(0.0),
-        height: (paper_b.height - INFOBAR_H - inset * 2.0).max(0.0),
+        height: (paper_b.height - inset * 2.0).max(0.0),
     }
 }
 
@@ -316,17 +343,65 @@ mod tests {
     use super::*;
 
     #[test]
-    fn airspace_inset_below_infobar() {
+    fn airspace_flush_inside_page_b() {
         let r = airspace_rect(Rect {
-            x: 272.0,
+            x: 277.0,
+            y: 31.0,
+            width: 988.0,
+            height: 738.0,
+        });
+        assert_eq!(r.x, 282.0);
+        assert_eq!(r.y, 36.0);
+        assert_eq!(r.width, 978.0);
+        assert_eq!(r.height, 728.0);
+    }
+
+    #[test]
+    fn page_b_cut_equal_top_bottom_web_size_unchanged() {
+        // 1280x800 window, sidebar 272: main area 1008x800.
+        // Before the cut Page B was y=15 h=770 and the web
+        // y=52 h=728 (32px strip inside Page B). After cutting
+        // 16px top and bottom the web keeps h=728, recenters
+        // 16px up, and the celah above/below Page B is equal.
+        let main = Rect {
+            x: SIDEBAR_W,
             y: 0.0,
             width: 1008.0,
             height: 800.0,
-        });
-        assert_eq!(r.x, 277.0);
-        assert_eq!(r.y, 37.0);
-        assert_eq!(r.width, 998.0);
-        assert_eq!(r.height, 758.0);
+        };
+        let page_b = page_b_rect(main);
+        assert_eq!(page_b.y, 31.0);
+        assert_eq!(page_b.height, 738.0);
+        assert_eq!(800.0 - (page_b.y + page_b.height), page_b.y);
+        let web = airspace_rect(page_b);
+        assert_eq!(web.height, 728.0);
+        assert_eq!(web.y, 52.0 - PAGE_B_CUT_H);
+        assert_eq!(web.width, 978.0);
+        // Left/right celah unchanged by the cut.
+        assert_eq!(page_b.x - SIDEBAR_W, MOAT_W);
+        assert_eq!(
+            1280.0 - (page_b.x + page_b.width),
+            MOAT_W + OUTER_BREATHING_W
+        );
+    }
+
+    #[test]
+    fn page_b_geometry_snaps_at_125_percent() {
+        // Feunix laptop scaling: every Page B edge must land
+        // within one physical px after edge snapping at 125%.
+        let main = Rect {
+            x: SIDEBAR_W,
+            y: 0.0,
+            width: 1264.0,
+            height: 825.6,
+        };
+        let page_b = page_b_rect(main);
+        let web = airspace_rect(page_b);
+        for v in [page_b.y, page_b.height, web.y, web.height] {
+            let snapped = snap_logical(v, 1.25);
+            assert!((snapped * 1.25 - v * 1.25).abs() <= 1.0, "{v} -> {snapped}");
+        }
+        assert_eq!(PAGE_A_BAND_H, 10.0 + PAGE_B_CUT_H);
     }
 
     #[test]

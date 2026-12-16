@@ -586,7 +586,7 @@ const LOG_SEED = [
   "tier Research Active, Warm cap 2 respected",
   "telemetry PrivateUsage poll ok, 3 live environments",
   "pool Proton Free NL Standby, zero traffic",
-  "info-bar strip reserved 32px, bounds unchanged",
+  "page-a bands reserved above/below page b, web bounds unchanged",
   "chrome view opened, account webview hidden",
 ];
 

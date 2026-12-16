@@ -1,6 +1,6 @@
 ---
 name: Lobby
-version: 7.0.1
+version: 7.1.0
 status: Feunix-approved visual (v31) + Zen technical lock; Zen brief review selesai 2026-12-13, handoff resolved, PR1 menunggu greenlight Feunix
 direction: Frosted Smoked Stone-Glass, dark, warm SAND on stone
 surface: Lobby · Clean Test v31 (~/workspace/ts-spaces/lobby-clean/index.html)
@@ -10,11 +10,13 @@ fonts:
   mono: IBM Plex Mono 400 (readout only, tanpa italic)
 layout:
   sidebar-width: 272px (fixed, no collapse)
-  infobar-height: 32px (always reserved)
+  pagea-band-height: 26px above and below Page B (10px breathing + 16px Page B cut)
   moat: 11px cutout radius / 5px Layer 0 / 6px Paper B
 ---
 
-# Lobby — Design System v7.0.1
+# Lobby — Design System v7.1.0
+
+7.1.0 (2026-12-16, Feunix design decision): Page B is cut 16px at the top and 16px at the bottom (the former 32px info-bar strip inside Page B, split equally). The web keeps its exact size and sits flush inside Page B; the celah above/below Page B widens equally and Page A's top/bottom edges thicken into 26px bands. Notifications/warnings live in the top Page A band, calm permanent status in the bottom band; the web never shifts when a notification appears or disappears. Left/right celah unchanged.
 
 7.0.1 (2026-12-13, doc-only): geometri scrollbar §5 dikoreksi hasil review Zen, weight font dikunci tertulis, §7/§8 disesuaikan status handoff; nol perubahan visual, token, atau kontrak produksi.
 
@@ -101,7 +103,7 @@ toleransi ±1 physical px pada scaling 125%. Dinilai di QA 100% dan 125%.
   layer interior. Terverifikasi 1920×1080, 1536×864, 1440×900, nol
   overflow. Baris Character 246×52px. Konten chrome dalam (Settings/
   Diagnostics/Add/Empty) terpusat max-width 800px; Paper B dan
-  info-bar tetap full-width.
+  band Page A tetap full-width.
 - **HWND WebView2 tidak pernah di-rounded-clip.** Ia di-inset di dalam
   frame Paper B sebesar token `--hwnd-frame-inset` (logical px di
   `tokens.css`; nilai awal = moat 5px, nilai final dikunci QA airspace
@@ -121,16 +123,16 @@ toleransi ±1 physical px pada scaling 125%. Dinilai di QA 100% dan 125%.
 
 - **Nol notifikasi/toast di sidebar 272px** (bertabrakan dengan menu
   bawah). QA menegakkan 0 elemen notifikasi di sidebar dan oklusi
-  menu/info-bar 0px.
+  menu/band Page A 0px.
 - Feedback rutin: crossfade inline di teks URL/status bar toolbar,
   pulih otomatis 2,5 detik; token generasi + timer disimpan/dibatalkan
   + pre-sync sebelum reveal — stale/ghost frame 0, tidak pernah flash
   "Switched to …" basi.
-- Alert penting: strip info-bar 1 baris 32px di puncak pane kanan yang
+- Alert penting: band atas Page A 1 baris 26px di atas Page B yang
   **selalu ter-reserve** sehingga bounds WebView2 tidak pernah berubah.
-  Saat kosong strip menyatu dengan frame atas Paper B: tanpa teks,
+  Saat kosong band menyatu dengan tepi atas Page A: tanpa teks,
   tanpa ikon, tanpa plum menyala. Alert Dyed Plum crossfade masuk di
-  strip yang sama (surface-first enter, text-first exit, crossfade
+  band yang sama (surface-first enter, text-first exit, crossfade
   ganti-alert 120ms, offset enter -3px). Maks 1 aksi terlihat. Copy
   terkunci: "Tunnel dropped · Session paused — direct traffic blocked",
   "Proton slot busy · Research waiting in standby".
