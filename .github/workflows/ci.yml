@@ -163,6 +163,13 @@ jobs:
           ! grep -q '"csp": null' src-tauri/tauri.conf.json
           grep -q "connect-src ipc: http://ipc.localhost" src-tauri/tauri.conf.json
           grep -q "default-src 'none'" src-tauri/tauri.conf.json
+          # Auto update activation: signed artifacts on release
+          # tags only; PR CI builds unsigned with --no-sign and
+          # never sees the signing secret.
+          grep -q '"createUpdaterArtifacts": true' src-tauri/tauri.conf.json
+          grep -q "TAURI_SIGNING_PRIVATE_KEY" .github/workflows/release.yml
+          grep -q "latest.json" .github/workflows/release.yml
+          ! grep -q "TAURI_SIGNING" .github/workflows/ci.yml
           grep -q "panel loaded" src-tauri/src/webview_host.rs
           ! grep -q "POOL_SEED" ui/src/chrome.tsx
           ! grep -rnE "Batal|Pembaruan|Ekspor|Mengunduh|Coba lagi|Pindah slot" ui/src
@@ -225,7 +232,7 @@ jobs:
         shell: pwsh
         working-directory: src-tauri
         run: |
-          pnpm dlx @tauri-apps/cli@2 build --bundles nsis
+          pnpm dlx @tauri-apps/cli@2 build --bundles nsis --no-sign
       - name: runtime smoke (cast evidence)
         shell: pwsh
         run: |
