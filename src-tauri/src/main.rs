@@ -34,6 +34,31 @@ struct Character {
     /// the panel explains instead of loading blank.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pool_id: Option<String>,
+    /// Target page for this Character (Gate A: simple per-Character
+    /// URL set at Add/Edit, no browser chrome). Defaults to
+    /// muse.ai for roster files written before Gate A.
+    #[serde(default = "default_url")]
+    url: String,
+}
+
+fn default_url() -> String {
+    "https://muse.ai/".to_string()
+}
+
+/// Accept only http/https target URLs; anything else would let a
+/// Character panel escape the account webview contract.
+fn validate_url(raw: &str) -> Result<String, String> {
+    let url = raw.trim();
+    let url = if url.is_empty() {
+        default_url()
+    } else {
+        url.to_string()
+    };
+    let parsed: tauri::Url = url.parse().map_err(|_| format!("not a valid URL: {url}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("Character URL must start with http:// or https://".to_string());
+    }
+    Ok(parsed.to_string())
 }
 
 /// A stored route pool. Key material is persisted only inside
@@ -74,6 +99,7 @@ struct CharacterDto {
     routing: String,
     pool_id: Option<String>,
     pool_name: Option<String>,
+    url: String,
 }
 
 #[derive(serde::Serialize, Clone)]
@@ -106,6 +132,10 @@ struct HostState {
     routing: std::collections::HashMap<String, (String, Option<u32>)>,
     netd: Option<Arc<netd::NetdClient>>,
     pools: Vec<Pool>,
+    /// Profile dirs whose deletion is still owed (locked at remove
+    /// time); retried on startup so a removed session can never be
+    /// inherited. Persisted in roster.json.
+    pending_deletes: Vec<String>,
 }
 
 impl HostState {
@@ -149,6 +179,7 @@ impl HostState {
                             .find(|p| &p.id == pid)
                             .map(|p| p.name.clone())
                     }),
+                    url: c.url.clone(),
                 })
                 .collect(),
             notices,
@@ -190,26 +221,93 @@ fn roster_file(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
         .join("roster.json"))
 }
 
-/// Persist the roster list (id + name). Profiles live separately
-/// under accounts/<id> and survive Discard and roster removal of
-/// other characters.
-fn persist(app: &tauri::AppHandle, state: &HostState) {
-    if let Ok(path) = roster_file(app) {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(json) = serde_json::to_string(&state.characters) {
-            let _ = std::fs::write(path, json);
-        }
+/// Atomic file replace: write a temp sibling, fsync, then replace
+/// the destination in one step. A crash mid-write leaves either the
+/// old file or the new file, never a truncated one (Gate A item 8).
+fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
+    let tmp = path.with_extension("tmp");
+    {
+        let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+        f.write_all(bytes).map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())?;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let wide = |p: &std::path::Path| {
+            p.as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect::<Vec<u16>>()
+        };
+        let (from, to) = (wide(&tmp), wide(path));
+        let ok = unsafe {
+            windows::Win32::Storage::FileSystem::MoveFileExW(
+                windows::core::PCWSTR(from.as_ptr()),
+                windows::core::PCWSTR(to.as_ptr()),
+                windows::Win32::Storage::FileSystem::MOVEFILE_REPLACE_EXISTING
+                    | windows::Win32::Storage::FileSystem::MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        ok.map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(windows))]
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+    Ok(())
 }
 
-fn load_characters(app: &tauri::AppHandle) -> Vec<Character> {
-    roster_file(app)
+/// On-disk roster shape. Older files were a bare character array;
+/// both load, only the object form is written. next_id is persisted
+/// monotonic so a removed id is never reused (session leak, item 3).
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct RosterFile {
+    #[serde(default)]
+    next_id: u64,
+    #[serde(default)]
+    characters: Vec<Character>,
+    #[serde(default)]
+    pending_deletes: Vec<String>,
+}
+
+fn persist(app: &tauri::AppHandle, state: &HostState) -> Result<(), String> {
+    let file = RosterFile {
+        next_id: state.next_id,
+        characters: state.characters.clone(),
+        pending_deletes: state.pending_deletes.clone(),
+    };
+    let json = serde_json::to_string(&file).map_err(|e| e.to_string())?;
+    atomic_write(&roster_file(app)?, json.as_bytes())
+}
+
+fn load_roster(app: &tauri::AppHandle) -> RosterFile {
+    let Some(text) = roster_file(app)
         .ok()
         .and_then(|path| std::fs::read_to_string(path).ok())
-        .and_then(|json| serde_json::from_str::<Vec<Character>>(&json).ok())
-        .unwrap_or_default()
+    else {
+        return RosterFile::default();
+    };
+    if let Ok(file) = serde_json::from_str::<RosterFile>(&text) {
+        if !file.characters.is_empty() || file.next_id > 0 {
+            return file;
+        }
+    }
+    // Pre-Gate-A bare array: next_id recovered from max id once,
+    // then persisted monotonic from the first write onward.
+    let characters = serde_json::from_str::<Vec<Character>>(&text).unwrap_or_default();
+    let next_id = characters
+        .iter()
+        .filter_map(|c| c.id.strip_prefix("c-").and_then(|n| n.parse::<u64>().ok()))
+        .max()
+        .unwrap_or(0);
+    RosterFile {
+        next_id,
+        characters,
+        pending_deletes: Vec::new(),
+    }
 }
 
 fn pools_file(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
@@ -310,18 +408,11 @@ fn unprotect(bytes: &[u8]) -> Result<Vec<u8>, String> {
     Ok(bytes.to_vec())
 }
 
-fn persist_pools(app: &tauri::AppHandle, state: &HostState) {
-    if let Ok(path) = pools_file(app) {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(json) = serde_json::to_string(&state.pools) {
-            if let Ok(sealed) = protect(json.as_bytes()) {
-                let body = serde_json::json!({ "sealed_hex": hex_encode(&sealed) });
-                let _ = std::fs::write(path, body.to_string());
-            }
-        }
-    }
+fn persist_pools(app: &tauri::AppHandle, state: &HostState) -> Result<(), String> {
+    let json = serde_json::to_string(&state.pools).map_err(|e| e.to_string())?;
+    let sealed = protect(json.as_bytes())?;
+    let body = serde_json::json!({ "sealed_hex": hex_encode(&sealed) });
+    atomic_write(&pools_file(app)?, body.to_string().as_bytes())
 }
 
 fn load_pools(app: &tauri::AppHandle) -> Vec<Pool> {
@@ -392,8 +483,16 @@ fn apply_transitions(
             &t.id,
             t.to,
             data_directory(app, &t.id)?,
-            rect,
-            state.chrome_visible,
+            webview_host::TierView {
+                rect,
+                chrome_visible: state.chrome_visible,
+                url: state
+                    .characters
+                    .iter()
+                    .find(|c| c.id == t.id)
+                    .map(|c| c.url.clone())
+                    .unwrap_or_else(default_url),
+            },
             &state.proxy_endpoint(&t.id),
         )
         .map_err(|e| e.to_string())?;
@@ -472,7 +571,9 @@ async fn add_character(
     app: tauri::AppHandle,
     host: tauri::State<'_, Host>,
     name: String,
+    url: Option<String>,
 ) -> Result<RosterDto, String> {
+    let url = validate_url(url.as_deref().unwrap_or(""))?;
     let mut state = lock(&host)?;
     state.next_id += 1;
     let id = format!("c-{}", state.next_id);
@@ -492,6 +593,7 @@ async fn add_character(
         name,
         port,
         pool_id: None,
+        url,
     });
     state.tokens.insert(id.clone(), netd::generate_token());
     state.routes.insert(id.clone(), netd::RouteConfig::closed());
@@ -513,7 +615,7 @@ async fn add_character(
         .select(&id, now_ms())
         .map_err(|e| format!("select failed: {e:?}"))?;
     let notices = apply_transitions(&app, &state, &transitions)?;
-    persist(&app, &state);
+    persist(&app, &state)?;
     Ok(state.dto(notices))
 }
 
@@ -573,7 +675,26 @@ async fn remove_character(
         client.close_account(&id);
     }
     let notices = apply_transitions(&app, &state, &transitions)?;
-    persist(&app, &state);
+    // Delete the local session profile (item 3): the UI promises
+    // it, and a leftover profile must never be inherited. WebView2
+    // may hold files briefly after close, so retry, then record a
+    // pending delete that startup retries before anything loads.
+    let profile = data_directory(&app, &id)?;
+    let mut deleted = !profile.exists();
+    for _ in 0..10 {
+        if deleted {
+            break;
+        }
+        deleted = std::fs::remove_dir_all(&profile).is_ok() || !profile.exists();
+        if !deleted {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    }
+    if !deleted && !state.pending_deletes.contains(&id) {
+        state.pending_deletes.push(id.clone());
+        eprintln!("lobby: profile delete pending {id}");
+    }
+    persist(&app, &state)?;
     Ok(state.dto(notices))
 }
 
@@ -583,6 +704,7 @@ async fn rename_character(
     host: tauri::State<'_, Host>,
     id: String,
     name: String,
+    url: Option<String>,
 ) -> Result<RosterDto, String> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
@@ -593,7 +715,34 @@ async fn rename_character(
         return Err(format!("unknown character {id}"));
     };
     c.name = trimmed.to_string();
-    persist(&app, &state);
+    if let Some(raw) = url {
+        c.url = validate_url(&raw)?;
+    }
+    let target = c.url.clone();
+    persist(&app, &state)?;
+    // Live panel follows the edited URL immediately.
+    webview_host::navigate_account(&app, &id, &target);
+    Ok(state.dto(Vec::new()))
+}
+
+/// Point a Character panel at its target URL (Gate A item 1).
+/// Persists the URL and navigates the live webview if one exists;
+/// a Discarded Character loads it on next creation.
+#[tauri::command]
+async fn navigate_character(
+    app: tauri::AppHandle,
+    host: tauri::State<'_, Host>,
+    id: String,
+    url: String,
+) -> Result<RosterDto, String> {
+    let url = validate_url(&url)?;
+    let mut state = lock(&host)?;
+    let Some(c) = state.characters.iter_mut().find(|c| c.id == id) else {
+        return Err(format!("unknown character {id}"));
+    };
+    c.url = url.clone();
+    persist(&app, &state)?;
+    webview_host::navigate_account(&app, &id, &url);
     Ok(state.dto(Vec::new()))
 }
 
@@ -648,7 +797,7 @@ async fn import_pool(
             }),
         },
     });
-    persist_pools(&app, &state);
+    persist_pools(&app, &state)?;
     eprintln!("lobby: pool imported name={name} kind=wireguard");
     Ok(pool_dtos(&state))
 }
@@ -659,15 +808,44 @@ async fn remove_pool(
     host: tauri::State<'_, Host>,
     pool_id: String,
 ) -> Result<Vec<PoolDto>, String> {
-    let mut state = lock(&host)?;
-    state.pools.retain(|p| p.id != pool_id);
-    for c in state.characters.iter_mut() {
-        if c.pool_id.as_deref() == Some(pool_id.as_str()) {
-            c.pool_id = None;
+    let (client, affected) = {
+        let mut state = lock(&host)?;
+        if !state.pools.iter().any(|p| p.id == pool_id) {
+            return Err(format!("unknown pool {pool_id}"));
+        }
+        // Close every route using this pool first (item 4): traffic
+        // stops and the Proton slot frees before the pool vanishes.
+        let affected: Vec<String> = state
+            .characters
+            .iter()
+            .filter(|c| c.pool_id.as_deref() == Some(pool_id.as_str()))
+            .map(|c| c.id.clone())
+            .collect();
+        for id in &affected {
+            state.routes.insert(id.clone(), netd::RouteConfig::closed());
+            state
+                .routing
+                .insert(id.clone(), ("standby".to_string(), None));
+        }
+        for c in state.characters.iter_mut() {
+            if c.pool_id.as_deref() == Some(pool_id.as_str()) {
+                c.pool_id = None;
+            }
+        }
+        state.pools.retain(|p| p.id != pool_id);
+        persist_pools(&app, &state)?;
+        persist(&app, &state)?;
+        (state.netd.clone(), affected)
+    };
+    if let Some(client) = client {
+        for id in &affected {
+            client
+                .set_route(id, &netd::RouteConfig::closed())
+                .map_err(|e| format!("closing route for {id} failed: {e}"))?;
+            eprintln!("lobby: route closed {id} (pool removed)");
         }
     }
-    persist_pools(&app, &state);
-    persist(&app, &state);
+    let state = lock(&host)?;
     Ok(pool_dtos(&state))
 }
 
@@ -705,7 +883,7 @@ async fn assign_pool(
         };
         c.pool_id = pool_id.clone();
         state.routes.insert(id.clone(), route.clone());
-        persist(&app, &state);
+        persist(&app, &state)?;
         route
     };
     eprintln!(
@@ -818,8 +996,16 @@ async fn set_airspace(
                 &id,
                 Tier::Active,
                 data_directory(&app, &id)?,
-                snapped,
-                state.chrome_visible,
+                webview_host::TierView {
+                    rect: snapped,
+                    chrome_visible: state.chrome_visible,
+                    url: state
+                        .characters
+                        .iter()
+                        .find(|c| c.id == id)
+                        .map(|c| c.url.clone())
+                        .unwrap_or_else(default_url),
+                },
                 &state.proxy_endpoint(&id),
             )
             .map_err(|e| e.to_string())?;
@@ -1218,14 +1404,22 @@ fn main() {
             // honestly empty and the UI shows the empty-roster
             // edge state (EDGE-STATES section 7); no seed
             // Character is fabricated.
-            let mut characters = load_characters(&handle);
+            let roster_file_data = load_roster(&handle);
+            // Retry owed profile deletions before any webview loads.
+            let mut pending_deletes = Vec::new();
+            for id in &roster_file_data.pending_deletes {
+                if let Ok(dir) = data_directory(&handle, id) {
+                    if dir.exists() && std::fs::remove_dir_all(&dir).is_err() {
+                        pending_deletes.push(id.clone());
+                    }
+                }
+            }
+            let mut characters = roster_file_data.characters;
             let mut roster = Roster::new();
-            let mut next_id = 0u64;
+            // Persisted monotonic next_id: never reuse a removed id.
+            let next_id = roster_file_data.next_id;
             for c in &characters {
                 let _ = roster.add(&c.id);
-                if let Some(n) = c.id.strip_prefix("c-").and_then(|s| s.parse::<u64>().ok()) {
-                    next_id = next_id.max(n);
-                }
             }
             if let Some(first) = characters.first() {
                 let _ = roster.select(&first.id, now_ms());
@@ -1297,8 +1491,11 @@ fn main() {
                 routing,
                 netd: netd_client,
                 pools,
+                pending_deletes,
             };
-            persist(&handle, &state);
+            if let Err(e) = persist(&handle, &state) {
+                eprintln!("lobby: startup persist failed: {e}");
+            }
             app.manage(Host(Mutex::new(state)));
             app.manage(PendingUpdate(Mutex::new(None)));
             if let Some(window) = app.get_window("main") {
@@ -1325,6 +1522,7 @@ fn main() {
             set_character_tier,
             remove_character,
             rename_character,
+            navigate_character,
             pools_snapshot,
             import_pool,
             remove_pool,
