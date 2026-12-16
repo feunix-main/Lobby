@@ -107,6 +107,7 @@ pub fn create_account_webview(
     data_directory: std::path::PathBuf,
     rect: Rect,
     proxy: &ProxyEndpoint,
+    url: &str,
 ) -> tauri::Result<()> {
     // additional_browser_args takes &'static str; the per-account
     // proxy argument is leaked once per webview creation (bounded,
@@ -121,7 +122,10 @@ pub fn create_account_webview(
     );
     let builder = WebviewBuilder::new(
         account_label(id),
-        WebviewUrl::External("about:blank".parse().expect("static url")),
+        WebviewUrl::External(
+            url.parse()
+                .unwrap_or_else(|_| "https://muse.ai/".parse().expect("static url")),
+        ),
     )
     .data_directory(data_directory)
     .proxy_url(
@@ -135,6 +139,7 @@ pub fn create_account_webview(
         LogicalPosition::new(rect.x, rect.y),
         LogicalSize::new(rect.width, rect.height),
     )?;
+    eprintln!("lobby: panel load {id} url={url}");
     install_com_hooks(&webview, proxy, id);
     Ok(())
 }
@@ -146,6 +151,16 @@ pub fn close_account_webview(app: &AppHandle, id: &str) -> tauri::Result<()> {
         wv.close()?;
     }
     Ok(())
+}
+
+/// Navigate a live account webview to its target URL. No-op when
+/// the Character is Discarded (creation loads the URL then).
+pub fn navigate_account(app: &AppHandle, id: &str, url: &str) {
+    if let Some(wv) = app.get_webview(&account_label(id)) {
+        if let Ok(parsed) = url.parse() {
+            let _ = wv.navigate(parsed);
+        }
+    }
 }
 
 fn bounds_gates() -> &'static std::sync::Mutex<std::collections::HashMap<String, BoundsGate>> {
@@ -181,7 +196,10 @@ fn apply_bounds(app: &AppHandle, id: &str, rect: Rect) -> tauri::Result<()> {
 pub fn set_account_bounds(app: &AppHandle, id: &str, rect: Rect) -> tauri::Result<()> {
     let apply_now = {
         let mut gates = bounds_gates().lock().unwrap_or_else(|e| e.into_inner());
-        gates.entry(id.to_string()).or_default().offer(rect, now_ms())
+        gates
+            .entry(id.to_string())
+            .or_default()
+            .offer(rect, now_ms())
     };
     if let Some(rect) = apply_now {
         return apply_bounds(app, id, rect);
@@ -189,7 +207,9 @@ pub fn set_account_bounds(app: &AppHandle, id: &str, rect: Rect) -> tauri::Resul
     let app = app.clone();
     let id = id.to_string();
     std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(BoundsGate::MIN_INTERVAL_MS));
+        std::thread::sleep(std::time::Duration::from_millis(
+            BoundsGate::MIN_INTERVAL_MS,
+        ));
         let trailing = {
             let mut gates = bounds_gates().lock().unwrap_or_else(|e| e.into_inner());
             gates.get_mut(&id).and_then(|g| g.poll(now_ms()))
@@ -217,21 +237,32 @@ pub fn set_account_visible(app: &AppHandle, id: &str, visible: bool) -> tauri::R
 /// Apply one core-decided tier transition to the host. `chrome_visible`
 /// is true while a full-area chrome view covers the airspace, so an
 /// Active character stays hidden underneath it without resizing.
+/// Geometry + visibility + target page for one tier application.
+pub struct TierView {
+    pub rect: Rect,
+    pub chrome_visible: bool,
+    pub url: String,
+}
+
 pub fn apply_tier(
     app: &AppHandle,
     id: &str,
     tier: Tier,
     data_directory: std::path::PathBuf,
-    rect: Rect,
-    chrome_visible: bool,
+    view: TierView,
     proxy: &ProxyEndpoint,
 ) -> tauri::Result<()> {
+    let TierView {
+        rect,
+        chrome_visible,
+        url,
+    } = view;
     match tier {
         Tier::Discarded => close_account_webview(app, id),
         Tier::Active | Tier::Warm | Tier::Suspended => {
             if !has_account_webview(app, id) {
                 let window = app.get_window("main").ok_or(tauri::Error::WindowNotFound)?;
-                create_account_webview(&window, id, data_directory, rect, proxy)?;
+                create_account_webview(&window, id, data_directory, rect, proxy, &url)?;
             }
             set_account_bounds(app, id, rect)?;
             match tier {

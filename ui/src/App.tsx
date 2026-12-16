@@ -54,6 +54,7 @@ interface Character {
   routing: Routing;
   pool_id?: string | null;
   pool_name?: string | null;
+  url?: string;
   last_used: number;
 }
 
@@ -149,7 +150,8 @@ function mergeRows(
       existing.latency_ms === incoming.latency_ms &&
       existing.routing === incoming.routing &&
       existing.pool_id === incoming.pool_id &&
-      existing.pool_name === incoming.pool_name
+      existing.pool_name === incoming.pool_name &&
+      existing.url === incoming.url
     ) {
       return existing;
     }
@@ -556,6 +558,7 @@ export function App() {
     mode: "add" | "rename";
     id?: string;
     value: string;
+    url: string;
   } | null>(null);
   const charactersRef = useRef(characters);
   charactersRef.current = characters;
@@ -744,7 +747,12 @@ export function App() {
       setMenu(null);
       if (action === "rename") {
         const target = characters.find((c) => c.id === id);
-        setNameForm({ mode: "rename", id, value: target?.name ?? "" });
+        setNameForm({
+          mode: "rename",
+          id,
+          value: target?.name ?? "",
+          url: target?.url ?? "https://muse.ai/",
+        });
         return;
       }
       if (action === "remove") {
@@ -792,7 +800,7 @@ export function App() {
   }, []);
 
   const addCharacter = useCallback(
-    (name: string) => {
+    (name: string, url: string) => {
       setMenu(null);
       if (!inTauri) {
         seqRef.current += 1;
@@ -816,7 +824,7 @@ export function App() {
         });
         return;
       }
-      void invoke<RosterDto>("add_character", { name })
+      void invoke<RosterDto>("add_character", { name, url })
         .then(applySnapshot)
         .catch(() => {});
     },
@@ -827,16 +835,19 @@ export function App() {
     if (!nameForm) return;
     const value = nameForm.value.trim();
     if (nameForm.mode === "add") {
-      addCharacter(value || "New character");
+      addCharacter(value || "New character", nameForm.url);
     } else if (nameForm.id && value) {
       if (!inTauri) {
         setCharacters((prev) =>
-          prev.map((c) => (c.id === nameForm.id ? { ...c, name: value } : c)),
+          prev.map((c) =>
+            c.id === nameForm.id ? { ...c, name: value, url: nameForm.url } : c,
+          ),
         );
       } else {
         void invoke<RosterDto>("rename_character", {
           id: nameForm.id,
           name: value,
+          url: nameForm.url,
         })
           .then(applySnapshot)
           .catch(() => {});
@@ -1074,7 +1085,9 @@ export function App() {
             type="button"
             className="pressable w-full border border-transparent px-3 py-2 text-left text-ink2 transition-colors duration-150 hover:bg-hover hover:text-ink1"
             style={{ borderRadius: "var(--r-md)" }}
-            onClick={() => setNameForm({ mode: "add", value: "" })}
+            onClick={() =>
+              setNameForm({ mode: "add", value: "", url: "https://muse.ai/" })
+            }
           >
             + New Character
           </button>
@@ -1318,8 +1331,8 @@ export function App() {
                     </h1>
                     <p className="pt-2 text-ink2">
                       {nameForm.mode === "add"
-                        ? "Name this Character. You assign its route next in Proxy Pools."
-                        : "The session and route stay exactly as they are."}
+                        ? "Name this Character and its page. You assign its route next in Proxy Pools."
+                        : "The session and route stay as they are; the page follows the URL."}
                     </p>
                     <label className="sr-only" htmlFor="character-name">
                       Character name
@@ -1330,6 +1343,21 @@ export function App() {
                       value={nameForm.value}
                       onChange={(e) =>
                         setNameForm({ ...nameForm, value: e.target.value })
+                      }
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") submitNameForm();
+                        if (e.key === "Escape") setNameForm(null);
+                      }}
+                    />
+                    <label className="sr-only" htmlFor="character-url">
+                      Character URL
+                    </label>
+                    <input
+                      id="character-url"
+                      className="chrome-input mt-3 w-full max-w-[420px] px-3 py-2 text-ink1"
+                      value={nameForm.url}
+                      onChange={(e) =>
+                        setNameForm({ ...nameForm, url: e.target.value })
                       }
                       onKeyDown={(e) => {
                         if (e.key === "Enter") submitNameForm();
@@ -1514,7 +1542,13 @@ export function App() {
                   />
                 ) : characters.length === 0 && view === null ? (
                   <EmptyRosterView
-                    onAdd={() => setNameForm({ mode: "add", value: "" })}
+                    onAdd={() =>
+                      setNameForm({
+                        mode: "add",
+                        value: "",
+                        url: "https://muse.ai/",
+                      })
+                    }
                     onPools={() => setView("pools")}
                   />
                 ) : view === "settings" ? (
