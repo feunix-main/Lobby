@@ -270,22 +270,47 @@ try {
   if ($blockedIps.Count -gt 0) {
     New-NetFirewallRule -DisplayName "LobbyReleaseGateBlock" -Direction Outbound -Action Block -RemoteAddress $blockedIps | Out-Null
   }
+  # CDN answers rotate: an address resolved after the first
+  # firewall rule can bypass it (main run 49852271940 reached
+  # go.microsoft.com on a fresh address). Re-resolve every
+  # blocked host, widen the firewall rule to the union, and
+  # probe again, up to four rounds, before failing the gate.
   $probeResult = "not attempted"
-  $probeClient = New-Object System.Net.Sockets.TcpClient
-  try {
-    $connect = $probeClient.ConnectAsync("go.microsoft.com", 443)
-    if ($connect.Wait(8000) -and $probeClient.Connected) {
-      $probeResult = "reachable: TCP connect to go.microsoft.com:443 succeeded despite block"
-    } else {
-      $probeResult = "blocked: TCP connect to go.microsoft.com:443 timed out"
-    }
-  } catch {
-    $probeResult = "blocked: $($_.Exception.GetBaseException().Message)"
-  } finally { $probeClient.Close() }
   $seenAddresses = @()
-  try { $seenAddresses = @([System.Net.Dns]::GetHostAddresses("go.microsoft.com") | ForEach-Object { $_.IPAddressToString }) } catch { $seenAddresses = @("error: $($_.Exception.Message)") }
+  foreach ($round in 1..4) {
+    $probeClient = New-Object System.Net.Sockets.TcpClient
+    try {
+      $connect = $probeClient.ConnectAsync("go.microsoft.com", 443)
+      if ($connect.Wait(8000) -and $probeClient.Connected) {
+        $probeResult = "reachable: TCP connect to go.microsoft.com:443 succeeded despite block"
+      } else {
+        $probeResult = "blocked: TCP connect to go.microsoft.com:443 timed out"
+      }
+    } catch {
+      $probeResult = "blocked: $($_.Exception.GetBaseException().Message)"
+    } finally { $probeClient.Close() }
+    try { $seenAddresses = @([System.Net.Dns]::GetHostAddresses("go.microsoft.com") | ForEach-Object { $_.IPAddressToString }) } catch { $seenAddresses = @("error: $($_.Exception.Message)") }
+    if ($probeResult -like "blocked:*") { break }
+    $freshIps = @()
+    foreach ($h in $blockedHosts) {
+      foreach ($type in @("A", "AAAA")) {
+        try {
+          $freshIps += @(Resolve-DnsName $h -Type $type -ErrorAction Stop | ForEach-Object { $_.IPAddress })
+        } catch { Write-Host "re-resolve $h $type failed: $($_.Exception.Message)" }
+      }
+      try {
+        $freshIps += @([System.Net.Dns]::GetHostAddresses($h) | ForEach-Object { $_.IPAddressToString })
+      } catch { Write-Host "re-resolve GetHostAddresses $h failed: $($_.Exception.Message)" }
+    }
+    $blockedIps = @($blockedIps + $freshIps | Where-Object { $_ } | Sort-Object -Unique)
+    ipconfig /flushdns | Out-Null
+    if ($blockedIps.Count -gt 0) {
+      Set-NetFirewallRule -DisplayName "LobbyReleaseGateBlock" -RemoteAddress $blockedIps | Out-Null
+    }
+    Write-Host "network block round $round still reachable; widened firewall rule to $($blockedIps.Count) addresses"
+  }
   $ev.network_block = [ordered]@{
-    method = "hosts file 0.0.0.0 entries plus outbound firewall block on pre-resolved addresses, added by the runner account (administrator), removed after install"
+    method = "hosts file 0.0.0.0 entries plus outbound firewall block on resolved addresses (widened across CDN rotation until the TCP probe is blocked), added by the runner account (administrator), removed after install"
     hosts = $blockedHosts
     blocked_addresses = $blockedIps
     bootstrapper_tcp_probe = $probeResult
