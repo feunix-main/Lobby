@@ -40,7 +40,10 @@ pub fn airspace_rect(paper_b: Rect) -> Rect {
 /// (logical px). Size shrinks first, then position, so the whole
 /// window stays inside the work area. Applied on move, resize and
 /// scaling change (150% finding: window must never overflow the
-/// logical work area after a DPI change).
+/// logical work area after a DPI change). Host policy (Agy
+/// review 2026-12-16): clamp runs only at startup and on a real
+/// scale-factor change, never from move/resize events, so the
+/// clamp can never fight the user or Windows itself.
 pub fn clamp_to_work_area(window: Rect, work: Rect) -> Rect {
     let width = window.width.min(work.width).max(0.0);
     let height = window.height.min(work.height).max(0.0);
@@ -178,6 +181,96 @@ impl ClampBreaker {
 
     pub fn is_tripped(&self) -> bool {
         self.tripped
+    }
+}
+
+/// Why the host is considering a clamp. Move/resize are
+/// deliberately absent: clamping from inside a move/resize event
+/// is the pattern that froze the LTSC laptop, and Windows already
+/// owns interactive geometry (including maximize/snap, whose
+/// outer rect legitimately extends past the work area by the
+/// invisible resize border).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClampTrigger {
+    Startup,
+    ScaleChanged,
+}
+
+/// Host gate: clamp only for startup/scale triggers and never
+/// while maximized or minimized (Windows reports a negative
+/// outer position for maximized windows; "correcting" it fights
+/// the shell).
+pub fn should_clamp(trigger: ClampTrigger, maximized: bool, minimized: bool) -> bool {
+    matches!(trigger, ClampTrigger::Startup | ClampTrigger::ScaleChanged)
+        && !maximized
+        && !minimized
+}
+
+/// Coalescing gate for WebView2 bounds commands. Rapid window
+/// resizes must not flood the WebView2 controller/GPU with a
+/// bounds command per event (Agy review: unthrottled bounds on
+/// every resize step likely contributed to the black screen on
+/// the Intel N100). Identical rects are dropped; changes inside
+/// `min_interval_ms` of the last applied command are deferred,
+/// and only the latest deferred rect is applied when due.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoundsGate {
+    last_applied: Option<Rect>,
+    last_applied_ms: u64,
+    pending: Option<Rect>,
+}
+
+impl BoundsGate {
+    pub const MIN_INTERVAL_MS: u64 = 16;
+
+    pub const fn new() -> Self {
+        Self { last_applied: None, last_applied_ms: 0, pending: None }
+    }
+
+    /// Offer a rect at `now_ms`. Returns the rect to apply now,
+    /// or `None` to drop/defer it.
+    pub fn offer(&mut self, rect: Rect, now_ms: u64) -> Option<Rect> {
+        if self.last_applied == Some(rect) {
+            self.pending = None;
+            return None;
+        }
+        if self.last_applied.is_none()
+            || now_ms.saturating_sub(self.last_applied_ms) >= Self::MIN_INTERVAL_MS
+        {
+            self.last_applied = Some(rect);
+            self.last_applied_ms = now_ms;
+            self.pending = None;
+            Some(rect)
+        } else {
+            self.pending = Some(rect);
+            None
+        }
+    }
+
+    /// Trailing edge: after the interval, apply the latest
+    /// deferred rect exactly once.
+    pub fn poll(&mut self, now_ms: u64) -> Option<Rect> {
+        let rect = self.pending?;
+        if now_ms.saturating_sub(self.last_applied_ms) < Self::MIN_INTERVAL_MS {
+            return None;
+        }
+        self.pending = None;
+        if self.last_applied == Some(rect) {
+            return None;
+        }
+        self.last_applied = Some(rect);
+        self.last_applied_ms = now_ms;
+        Some(rect)
+    }
+
+    pub fn has_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+}
+
+impl Default for BoundsGate {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -321,5 +414,51 @@ mod tests {
         for _ in 0..ClampBreaker::MAX_CORRECTIONS {
             assert!(breaker.allow_correction());
         }
+    }
+
+    #[test]
+    fn clamp_only_startup_and_scale_never_maximized_or_minimized() {
+        assert!(should_clamp(ClampTrigger::Startup, false, false));
+        assert!(should_clamp(ClampTrigger::ScaleChanged, false, false));
+        // Maximized: outer rect extends past work area by the
+        // invisible border; minimized: position is meaningless.
+        // Clamping either fights Windows.
+        assert!(!should_clamp(ClampTrigger::Startup, true, false));
+        assert!(!should_clamp(ClampTrigger::ScaleChanged, false, true));
+        assert!(!should_clamp(ClampTrigger::ScaleChanged, true, true));
+    }
+
+    #[test]
+    fn simulated_125_percent_startup_fits_with_margin() {
+        // 1920x1080 @125%: logical work 1536x825.6. Initial inner
+        // height 740 + frame 39 = 779 outer: 46.6 logical px of
+        // margin, so startup clamp is a no-op on Feunix's shape.
+        let work = Rect { x: 0.0, y: 0.0, width: 1536.0, height: 825.6 };
+        let outer = Rect { x: 0.0, y: 0.0, width: 1280.0, height: 779.0 };
+        assert_eq!(clamp_plan(outer, 1264.0, 740.0, work, 1.25), None);
+        // A scale change that shrinks the work area below the
+        // window still converges in one correction.
+        let small = Rect { height: 700.0, ..work };
+        let plan = clamp_plan(outer, 1264.0, 740.0, small, 1.25).expect("one correction");
+        assert_eq!(plan.inner_size, Some((1264.0, 661.0)));
+    }
+
+    #[test]
+    fn bounds_gate_coalesces_rapid_resize() {
+        let mut gate = BoundsGate::new();
+        let r = |w: f64| Rect { x: 0.0, y: 0.0, width: w, height: 600.0 };
+        assert_eq!(gate.offer(r(800.0), 0), Some(r(800.0)));
+        // 50 rapid resize events inside one interval: all deferred,
+        // only the latest survives.
+        for i in 1..=50u64 {
+            assert_eq!(gate.offer(r(800.0 + i as f64), i / 5), None);
+        }
+        assert!(gate.has_pending());
+        assert_eq!(gate.poll(15), None);
+        assert_eq!(gate.poll(16), Some(r(850.0)));
+        assert_eq!(gate.poll(100), None);
+        // Identical rect is dropped, never re-commanded.
+        assert_eq!(gate.offer(r(850.0), 200), None);
+        assert!(!gate.has_pending());
     }
 }
