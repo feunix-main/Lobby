@@ -876,6 +876,7 @@ fn main() {
             app.manage(Host(Mutex::new(state)));
             app.manage(PendingUpdate(Mutex::new(None)));
             if let Some(window) = app.get_window("main") {
+                webview_host::apply_dark_caption(&window);
                 clamp_window(&window);
                 let w = window.clone();
                 window.on_window_event(move |event| match event {

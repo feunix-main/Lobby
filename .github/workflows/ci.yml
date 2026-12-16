@@ -94,6 +94,8 @@ jobs:
           grep -q "tauri-plugin-updater" src-tauri/Cargo.toml
           grep -q "update_check" src-tauri/src/main.rs
           grep -q "external-link" src-tauri/src/webview_host.rs
+          grep -q "DWMWA_USE_IMMERSIVE_DARK_MODE" src-tauri/src/webview_host.rs
+          grep -q "apply_dark_caption" src-tauri/src/main.rs
           grep -q "pre-release-gates" docs/edge-states-pr5.md
           # Lux P1/P2: holder != target guard, one Retry label,
           # full English chrome UI (no Indonesian UI strings).
@@ -199,6 +201,58 @@ jobs:
           if ($exitedEarly) { throw "lobby.exe exited early (code $($p.ExitCode)) before cast evidence" }
           if (-not (Select-String -Path lobby-stderr.log -Pattern "cast ICoreWebView2_3 ok")) { throw "ICoreWebView2_3 cast not evidenced within 90s" }
           if (-not (Select-String -Path lobby-stderr.log -Pattern "cast ICoreWebView2_19 ok")) { throw "ICoreWebView2_19 cast not evidenced within 90s" }
+      - name: HWND capture, dark caption proof (PrintWindow)
+        shell: pwsh
+        run: |
+          # Feunix decision: native caption forced dark via DWM.
+          # Capture the real top-level window (not Edge headless)
+          # and assert the caption band is dark, never the light
+          # #F3F3F3 native titlebar Lux flagged.
+          $exe = Get-ChildItem -Recurse target/release -Filter "lobby.exe" | Select-Object -First 1
+          $p = Start-Process $exe.FullName -PassThru -RedirectStandardError lobby-caption-stderr.log
+          try {
+            $deadline = (Get-Date).AddSeconds(90)
+            while ((Get-Date) -lt $deadline -and $p.MainWindowHandle -eq 0) {
+              if ($p.HasExited) { throw "lobby.exe exited early (code $($p.ExitCode))" }
+              Start-Sleep -Seconds 2; $p.Refresh()
+            }
+            if ($p.MainWindowHandle -eq 0) { throw "main window handle never appeared" }
+            Start-Sleep -Seconds 5
+            Add-Type -AssemblyName System.Drawing
+            Add-Type @"
+          using System;
+          using System.Runtime.InteropServices;
+          public static class WinCap {
+            [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+            [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr dc, uint flags);
+            [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+          }
+          "@
+            $rect = New-Object WinCap+RECT
+            [WinCap]::GetWindowRect($p.MainWindowHandle, [ref]$rect) | Out-Null
+            $w = $rect.Right - $rect.Left; $h = $rect.Bottom - $rect.Top
+            Write-Host "window rect ${w}x${h}"
+            $bmp = New-Object System.Drawing.Bitmap($w, $h)
+            $g = [System.Drawing.Graphics]::FromImage($bmp)
+            $dc = $g.GetHdc()
+            # PW_RENDERFULLCONTENT = 2
+            $ok = [WinCap]::PrintWindow($p.MainWindowHandle, $dc, 2)
+            $g.ReleaseHdc($dc); $g.Dispose()
+            Write-Host "PrintWindow -> $ok"
+            $bmp.Save((Join-Path $PWD "hwnd-dark-caption.png"), [System.Drawing.Imaging.ImageFormat]::Png)
+            foreach ($x in @(60, [int]($w/2), ($w-160))) {
+              $c = $bmp.GetPixel($x, 15)
+              Write-Host "caption sample ($x,15) = #$($c.R.ToString('X2'))$($c.G.ToString('X2'))$($c.B.ToString('X2'))"
+              if ($c.R -gt 80 -or $c.G -gt 80 -or $c.B -gt 80) {
+                throw "caption pixel at ($x,15) is not dark; DWM dark caption did not take"
+              }
+            }
+            $bmp.Dispose()
+          } finally {
+            if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force; $p.WaitForExit() }
+            Get-Content lobby-caption-stderr.log -ErrorAction SilentlyContinue
+          }
+          if (-not (Select-String -Path lobby-caption-stderr.log -Pattern "dark caption immersive -> Ok")) { throw "dark caption immersive not evidenced" }
       - name: edge-state screenshots 100% and 125% plus state shots (Edge headless, built UI)
         shell: pwsh
         run: |
@@ -258,4 +312,5 @@ jobs:
           path: |
             edge-*.png
             state-*.png
+            hwnd-*.png
           if-no-files-found: warn

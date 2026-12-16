@@ -21,6 +21,69 @@ pub fn account_label(id: &str) -> String {
     format!("account-{id}")
 }
 
+/// Force the native caption dark so it merges with the Lobby
+/// chassis (Feunix decision: DWM dark caption, not a custom
+/// titlebar). Immersive dark mode attribute 20, falling back to
+/// the pre-18985 attribute 19; caption/text/border colors are
+/// Windows 11 attributes and fail as a graceful no-op on LTSC
+/// 19044, where immersive dark alone darkens the caption.
+/// Colors are COLORREF (0x00BBGGRR) of design tokens:
+/// chassis #16130F, ink1 #D8C8B6, line #2A251F. tokens.css is
+/// the source; these constants mirror it for the native frame.
+#[cfg(windows)]
+pub fn apply_dark_caption(window: &Window) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR,
+        DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWINDOWATTRIBUTE,
+    };
+    let Ok(raw) = window.hwnd() else {
+        eprintln!("lobby: dark caption skipped, no HWND");
+        return;
+    };
+    let hwnd = HWND(raw.0);
+    let dark: i32 = 1;
+    let set = |attr: DWMWINDOWATTRIBUTE, value: &u32| unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            attr,
+            value as *const u32 as *const std::ffi::c_void,
+            std::mem::size_of::<u32>() as u32,
+        )
+    };
+    let immersive = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark as *const i32 as *const std::ffi::c_void,
+            std::mem::size_of::<i32>() as u32,
+        )
+    };
+    let immersive = if immersive.is_ok() {
+        immersive
+    } else {
+        // Windows 10 builds before 18985 used attribute 19.
+        unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWINDOWATTRIBUTE(19),
+                &dark as *const i32 as *const std::ffi::c_void,
+                std::mem::size_of::<i32>() as u32,
+            )
+        }
+    };
+    eprintln!("lobby: dark caption immersive -> {immersive:?}");
+    // Windows 11 only; LTSC 19044 rejects these and keeps the
+    // immersive dark caption. Never an error path.
+    let caption = set(DWMWA_CAPTION_COLOR, &0x000F_1316);
+    let text = set(DWMWA_TEXT_COLOR, &0x00B6_C8D8);
+    let border = set(DWMWA_BORDER_COLOR, &0x001F_252A);
+    eprintln!("lobby: dark caption colors caption={caption:?} text={text:?} border={border:?}");
+}
+
+#[cfg(not(windows))]
+pub fn apply_dark_caption(_window: &Window) {}
+
 pub fn has_account_webview(app: &AppHandle, id: &str) -> bool {
     app.get_webview(&account_label(id)).is_some()
 }
