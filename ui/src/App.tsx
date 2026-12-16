@@ -18,8 +18,6 @@ import {
   type RuntimeState,
   TunnelDroppedView,
   type UpdateState,
-  VaultExportView,
-  VaultImportView,
   WakeFailedView,
   WakeView,
   WarmCapView,
@@ -451,8 +449,6 @@ type EdgeView =
   | { kind: "warm-cap"; targetId: string }
   | { kind: "kick"; pool: string }
   | { kind: "external"; url: string; name: string }
-  | { kind: "vault-export" }
-  | { kind: "vault-import" }
   | { kind: "wake-failed"; id: string; name: string };
 
 export function App() {
@@ -490,20 +486,15 @@ export function App() {
       : null,
   );
   const [view, setView] = useState<ChromeView | null>(
-    qa === "settings" ||
-      qa === "pools" ||
-      qa === "logs" ||
-      qa === "cselect" ||
-      qa === "vault-error" ||
-      qa?.startsWith("update-")
-      ? qa === "cselect" || qa === "vault-error" || qa?.startsWith("update-")
+    qa === "settings" || qa === "pools" || qa === "logs"
+      ? (qa as ChromeView)
+      : qa?.startsWith("update-")
         ? "settings"
-        : (qa as ChromeView)
-      : qa === "overflow"
-        ? "logs"
-        : qa === "leak-failed" || qa === "pool-duplicate"
-          ? "pools"
-          : null,
+        : qa === "overflow"
+          ? "logs"
+          : qa === "pool-duplicate"
+            ? "pools"
+            : null,
   );
   const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
   const [edge, setEdge] = useState<EdgeView | null>(
@@ -525,17 +516,13 @@ export function App() {
                       url: "https://example.com/some/long/path?ref=lobby",
                       name: "Research",
                     }
-                  : qa === "vault-export" || qa === "export"
-                    ? { kind: "vault-export" }
-                    : qa === "vault-import"
-                      ? { kind: "vault-import" }
-                      : qa === "wake-failed"
-                        ? {
-                            kind: "wake-failed",
-                            id: "c-5",
-                            name: "Old project with a long name",
-                          }
-                        : null,
+                  : qa === "wake-failed"
+                    ? {
+                        kind: "wake-failed",
+                        id: "c-5",
+                        name: "Old project with a long name",
+                      }
+                    : null,
   );
   const [search, setSearch] = useState(qa === "search-empty" ? "zzz" : "");
   const [offline, setOffline] = useState(
@@ -543,12 +530,6 @@ export function App() {
   );
   const [wakingId, setWakingId] = useState<string | null>(
     qa === "wake" ? "c-5" : null,
-  );
-  const [vaultAttempts, setVaultAttempts] = useState(0);
-  const [vaultErrorSeed, setVaultErrorSeed] = useState<string | null>(
-    qa === "vault-error"
-      ? "That passphrase does not open this vault. Check it again, or choose another file."
-      : null,
   );
   const [update, setUpdate] = useState<UpdateState>(
     qa === "update-available"
@@ -1510,43 +1491,16 @@ export function App() {
                       setEdge(null);
                     }}
                     onCopy={() => {
+                      const url = edge.url;
+                      setEdge(null);
                       void navigator.clipboard
-                        ?.writeText(edge.url)
-                        .catch(() => {});
-                      setEdge(null);
-                      setNotice("Link copied");
+                        ?.writeText(url)
+                        .then(() => setNotice("Link copied"))
+                        .catch(() =>
+                          setNotice("Copy failed — the link was not copied"),
+                        );
                     }}
                     onCancel={() => setEdge(null)}
-                  />
-                ) : edge?.kind === "vault-export" ? (
-                  <VaultExportView
-                    onExport={() => {
-                      setEdge(null);
-                      setNotice("Vault exported: lobby-vault.json");
-                    }}
-                    onCancel={() => setEdge(null)}
-                  />
-                ) : edge?.kind === "vault-import" ? (
-                  <VaultImportView
-                    characterCount={characters.length}
-                    configCount={2}
-                    onConfirm={() => {
-                      // Section 3: one passphrase message, no
-                      // crypto detail; rate limit after three.
-                      const attempts = vaultAttempts + 1;
-                      setVaultAttempts(attempts);
-                      setVaultErrorSeed(
-                        attempts >= 3
-                          ? "Too many attempts. Wait a moment, then try again."
-                          : "That passphrase does not open this vault. Check it again, or choose another file.",
-                      );
-                      setEdge(null);
-                      setView("settings");
-                    }}
-                    onCancel={() => {
-                      setEdge(null);
-                      setView("settings");
-                    }}
                   />
                 ) : edge?.kind === "wake-failed" ? (
                   <WakeFailedView
@@ -1587,20 +1541,10 @@ export function App() {
                   />
                 ) : view === "settings" ? (
                   <SettingsView
-                    cselectOpen={qa === "cselect"}
-                    vaultErrorSeed={vaultErrorSeed}
-                    vaultAttempts={vaultAttempts}
-                    onConfirmVaultExport={() =>
-                      setEdge({ kind: "vault-export" })
-                    }
-                    onConfirmVaultImport={() =>
-                      setEdge({ kind: "vault-import" })
-                    }
                     update={update}
                     onUpdateDownload={updateDownload}
                     onUpdateLater={() => setUpdate({ kind: "idle" })}
                     onUpdateRetry={updateCheck}
-                    onUpdateLog={() => setView("logs")}
                     onUpdateRestart={updateRestart}
                     onUpdateCheck={updateCheck}
                   />
@@ -1611,15 +1555,9 @@ export function App() {
                     onImport={importPool}
                     onAssign={assignPool}
                     onRemovePool={removePool}
-                    leakState={qa === "leak-failed" ? "failed" : "unverified"}
-                    onSuspendActive={
-                      active
-                        ? () => runActionConfirmed("suspend", active.id)
-                        : null
-                    }
                   />
                 ) : (
-                  <LogsView long={qa === "overflow"} />
+                  <LogsView />
                 )}
               </section>
             ) : (

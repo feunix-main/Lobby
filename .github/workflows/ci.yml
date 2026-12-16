@@ -60,14 +60,12 @@ jobs:
           grep -qF 'Tier ${active.tier}' ui/src/App.tsx
           grep -q "Proton Active Tunnel" ui/src/App.tsx
           grep -q "Proton Standby" ui/src/App.tsx
-          grep -q "cselect" ui/src/chrome.tsx
           # DESIGN.md section 4: zero notifications in the 272px
           # sidebar. No notification library, component, or call may
           # exist in UI source or manifests (comments included, so
           # this cannot false-positive on prose).
           ! grep -rniE "sonner|toaster|toast" ui/src ui/package.json ui/pnpm-lock.yaml
           grep -q "info-bar-notice" ui/src/App.tsx
-          grep -q "inline-feedback" ui/src/chrome.tsx
           # PR4 fail-closed alert: locked copy, one visible action,
           # routing axis labels present.
           grep -q "Tunnel dropped · Session paused — direct traffic blocked" ui/src/App.tsx
@@ -78,8 +76,6 @@ jobs:
           # notes, updater wiring, no Direct Direct duplication.
           grep -q "Move the Proton slot?" ui/src/edge.tsx
           grep -q "Open link outside Lobby?" ui/src/edge.tsx
-          grep -q "Export vault" ui/src/edge.tsx
-          grep -q "Import this vault?" ui/src/edge.tsx
           grep -q "WebView2 Runtime is not installed" ui/src/edge.tsx
           grep -q "Character connection closed safely" ui/src/edge.tsx
           grep -q "Warm limit reached" ui/src/edge.tsx
@@ -158,10 +154,18 @@ jobs:
           grep -q -- "--pagea-band-h" ui/src/App.tsx
           grep -q "Bottom Page A band" ui/src/App.tsx
           ! grep -rn "infobar-h" ui/src crates src-tauri/src
+          # Gate D (honest UI + security): no fake success stubs,
+          # unimplemented surfaces say so plainly, strict CSP.
+          grep -q "Vault export and import are not implemented yet" ui/src/chrome.tsx
+          grep -q "Logs are not implemented yet" ui/src/chrome.tsx
+          grep -q "Leak check is not implemented yet" ui/src/chrome.tsx
+          ! grep -rnE "Settings saved|Vault exported|LOG_SEED|Save settings" ui/src
+          ! grep -q '"csp": null' src-tauri/tauri.conf.json
+          grep -q "connect-src ipc: http://ipc.localhost" src-tauri/tauri.conf.json
+          grep -q "default-src 'none'" src-tauri/tauri.conf.json
           grep -q "panel loaded" src-tauri/src/webview_host.rs
           ! grep -q "POOL_SEED" ui/src/chrome.tsx
           ! grep -rnE "Batal|Pembaruan|Ekspor|Mengunduh|Coba lagi|Pindah slot" ui/src
-          grep -q "Enter and repeat the passphrase" ui/src/edge.tsx
       - name: lobby-core tests + clippy
         run: |
           cargo test -p lobby-core
@@ -486,7 +490,7 @@ jobs:
             # 100%: logical 1280x800 @DSF 1. 125%: logical 1024x640
             # @DSF 1.25 (physical 1280x800), proving the smaller
             # logical viewport Windows 125% scaling produces.
-            foreach ($shot in @(@("edge-100.png", "1", "1280,800", ""), @("edge-125.png", "1.25", "1024,640", ""), @("state-runtime.png", "1", "1280,800", "?qa=runtime"), @("state-tunnel.png", "1", "1280,800", "?qa=tunnel"), @("state-empty.png", "1", "1280,800", "?qa=empty"), @("state-update-available.png", "1", "1280,800", "?qa=update-available"), @("state-update-downloading.png", "1", "1280,800", "?qa=update-downloading"), @("state-update-failed.png", "1", "1280,800", "?qa=update-failed"), @("state-update-ready.png", "1", "1280,800", "?qa=update-ready"), @("state-offline.png", "1", "1280,800", "?qa=offline"), @("state-warm-cap.png", "1", "1280,800", "?qa=warm-cap"), @("state-kick.png", "1", "1280,800", "?qa=kick"), @("state-external.png", "1", "1280,800", "?qa=external"), @("state-vault-export.png", "1", "1280,800", "?qa=vault-export"), @("state-notice.png", "1", "1280,800", "?qa=notice"), @("state-search-empty.png", "1", "1280,800", "?qa=search-empty"))) {
+            foreach ($shot in @(@("edge-100.png", "1", "1280,800", ""), @("edge-125.png", "1.25", "1024,640", ""), @("state-runtime.png", "1", "1280,800", "?qa=runtime"), @("state-tunnel.png", "1", "1280,800", "?qa=tunnel"), @("state-empty.png", "1", "1280,800", "?qa=empty"), @("state-update-available.png", "1", "1280,800", "?qa=update-available"), @("state-update-downloading.png", "1", "1280,800", "?qa=update-downloading"), @("state-update-failed.png", "1", "1280,800", "?qa=update-failed"), @("state-update-ready.png", "1", "1280,800", "?qa=update-ready"), @("state-offline.png", "1", "1280,800", "?qa=offline"), @("state-warm-cap.png", "1", "1280,800", "?qa=warm-cap"), @("state-kick.png", "1", "1280,800", "?qa=kick"), @("state-external.png", "1", "1280,800", "?qa=external"), @("state-notice.png", "1", "1280,800", "?qa=notice"), @("state-search-empty.png", "1", "1280,800", "?qa=search-empty"))) {
               $profile = Join-Path $env:RUNNER_TEMP "edge-profile-$($shot[0])"
               $args = @("--headless", "--disable-gpu", "--no-first-run", "--user-data-dir=$profile", "--window-size=$($shot[2])", "--force-device-scale-factor=$($shot[1])", "--virtual-time-budget=5000", "--screenshot=$(Join-Path $PWD $shot[0])", "http://127.0.0.1:4173/$($shot[3])")
               $proc = Start-Process $edge -ArgumentList $args -Wait -NoNewWindow -PassThru -RedirectStandardError "edge-$($shot[0]).log"
