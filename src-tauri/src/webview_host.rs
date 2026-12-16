@@ -9,7 +9,7 @@
 //! - Discarded: controller closed, profile stays on disk under
 //!   `accounts/<id>`, recreated on select.
 
-use lobby_core::{BoundsGate, Rect, Tier};
+use lobby_core::{BoundsGate, BoundsOffer, Rect, Tier};
 #[cfg_attr(not(windows), allow(unused_imports))]
 use tauri::{
     AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, WebviewBuilder, WebviewUrl, Window,
@@ -147,6 +147,12 @@ pub fn create_account_webview(
 /// Close a character controller (Discarded tier). The profile under
 /// `accounts/<id>` stays on disk; selecting recreates the webview.
 pub fn close_account_webview(app: &AppHandle, id: &str) -> tauri::Result<()> {
+    // Gate B item 5: forget the bounds gate with the webview, so
+    // gates never accumulate for discarded/removed Characters
+    // and a recreated webview starts from a clean gate.
+    if let Ok(mut gates) = bounds_gates().lock() {
+        gates.remove(id);
+    }
     if let Some(wv) = app.get_webview(&account_label(id)) {
         wv.close()?;
     }
@@ -194,31 +200,52 @@ fn apply_bounds(app: &AppHandle, id: &str, rect: Rect) -> tauri::Result<()> {
 /// Deferred rects apply once on the trailing edge, so the final
 /// geometry is always exact.
 pub fn set_account_bounds(app: &AppHandle, id: &str, rect: Rect) -> tauri::Result<()> {
-    let apply_now = {
+    let offer = {
         let mut gates = bounds_gates().lock().unwrap_or_else(|e| e.into_inner());
         gates
             .entry(id.to_string())
             .or_default()
             .offer(rect, now_ms())
     };
-    if let Some(rect) = apply_now {
-        return apply_bounds(app, id, rect);
-    }
-    let app = app.clone();
-    let id = id.to_string();
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(
-            BoundsGate::MIN_INTERVAL_MS,
-        ));
-        let trailing = {
-            let mut gates = bounds_gates().lock().unwrap_or_else(|e| e.into_inner());
-            gates.get_mut(&id).and_then(|g| g.poll(now_ms()))
-        };
-        if let Some(rect) = trailing {
-            let _ = apply_bounds(&app, &id, rect);
+    match offer {
+        BoundsOffer::Apply(rect) => apply_bounds(app, id, rect),
+        // Identical rect: no command, no thread (Gate B item 5).
+        BoundsOffer::Dropped => Ok(()),
+        BoundsOffer::Deferred { spawn_timer } => {
+            if spawn_timer {
+                // Exactly one trailing-edge timer per webview for
+                // the whole burst, however many resize events the
+                // drag produces. It loops while a deferred rect
+                // remains, then disarms under the gate lock.
+                let app = app.clone();
+                let id = id.to_string();
+                std::thread::spawn(move || loop {
+                    std::thread::sleep(std::time::Duration::from_millis(
+                        BoundsGate::MIN_INTERVAL_MS,
+                    ));
+                    let (trailing, cont) = {
+                        let mut gates = bounds_gates().lock().unwrap_or_else(|e| e.into_inner());
+                        match gates.get_mut(&id) {
+                            Some(gate) => {
+                                let trailing = gate.poll(now_ms());
+                                (trailing, gate.timer_should_continue())
+                            }
+                            // Webview closed mid-burst: gate gone,
+                            // nothing to apply, timer ends.
+                            None => (None, false),
+                        }
+                    };
+                    if let Some(rect) = trailing {
+                        let _ = apply_bounds(&app, &id, rect);
+                    }
+                    if !cont {
+                        break;
+                    }
+                });
+            }
+            Ok(())
         }
-    });
-    Ok(())
+    }
 }
 
 /// Full-area chrome views hide the account webview; the page
@@ -565,8 +592,17 @@ mod windows_telemetry {
         }
         // Exactly one snapshot per poll, shared by every character.
         let parents = process_parents();
+        // Gate B item 11: open only the account browser trees,
+        // never every process on the OS.
+        let root_pids: Vec<u32> = roots.iter().map(|(_, pid)| *pid).collect();
+        let tree = lobby_core::tier::descendant_pids(&root_pids, &parents);
+        eprintln!(
+            "lobby: telemetry opened {} of {} processes",
+            tree.len(),
+            parents.len()
+        );
         let mut usage: HashMap<u32, u64> = HashMap::new();
-        for pid in parents.keys() {
+        for pid in &tree {
             if let Some(bytes) = process_private_usage(*pid) {
                 usage.insert(*pid, bytes);
             }
