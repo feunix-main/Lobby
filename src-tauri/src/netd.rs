@@ -158,12 +158,34 @@ fn assign_job_object(child: &Child) -> Result<usize, String> {
 impl NetdClient {
     pub fn spawn() -> Result<Arc<Self>, String> {
         let path = netd_path().ok_or_else(|| "lobby-netd sidecar not found".to_string())?;
-        let mut child = Command::new(&path)
+        let mut command = Command::new(&path);
+        command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            // Never inherit: the host is a Windows-subsystem app,
+            // so an inherited console would pop a terminal window
+            // over Lobby (Feunix finding 2026-12-16).
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            // CREATE_NO_WINDOW: the daemon must never show a
+            // console, whatever subsystem it was built with.
+            command.creation_flags(0x0800_0000);
+        }
+        let mut child = command
             .spawn()
             .map_err(|e| format!("spawn lobby-netd: {e}"))?;
+        if let Some(stderr) = child.stderr.take() {
+            std::thread::spawn(move || {
+                for line in BufReader::new(stderr).lines() {
+                    match line {
+                        Ok(line) => eprintln!("{line}"),
+                        Err(_) => break,
+                    }
+                }
+            });
+        }
         #[cfg(windows)]
         let job = match assign_job_object(&child) {
             Ok(job) => job,

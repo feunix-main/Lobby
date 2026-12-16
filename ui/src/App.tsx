@@ -6,6 +6,7 @@ import {
   type Confirmation,
   ConfirmationView,
   LogsView,
+  type Pool,
   PoolsView,
   SettingsView,
 } from "./chrome";
@@ -51,6 +52,8 @@ interface Character {
   ram_bytes: number | null;
   latency_ms: number | null;
   routing: Routing;
+  pool_id?: string | null;
+  pool_name?: string | null;
   last_used: number;
 }
 
@@ -144,7 +147,9 @@ function mergeRows(
       existing.tier === incoming.tier &&
       existing.ram_bytes === incoming.ram_bytes &&
       existing.latency_ms === incoming.latency_ms &&
-      existing.routing === incoming.routing
+      existing.routing === incoming.routing &&
+      existing.pool_id === incoming.pool_id &&
+      existing.pool_name === incoming.pool_name
     ) {
       return existing;
     }
@@ -152,7 +157,8 @@ function mergeRows(
   });
 }
 
-type TierAction = "select" | "warm" | "suspend" | "discard" | "remove";
+type TierAction =
+  "select" | "warm" | "suspend" | "discard" | "remove" | "rename";
 
 /** Preview-only mirror of the lobby-core cap rules, so the browser
  * preview behaves like the host (1 Active, max 2 Warm, LRU warm
@@ -402,6 +408,14 @@ const CharacterRow = memo(function CharacterRow({
             type="button"
             role="menuitem"
             className={menuItem}
+            onClick={() => onAction("rename", id)}
+          >
+            Rename
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className={menuItem}
             onClick={() => onAction("remove", id)}
           >
             Remove
@@ -537,10 +551,20 @@ export function App() {
             ? { kind: "ready", version: "0.2.0", closing: ["Research"] }
             : { kind: "idle" },
   );
+  const [pools, setPools] = useState<Pool[]>([]);
+  const [nameForm, setNameForm] = useState<{
+    mode: "add" | "rename";
+    id?: string;
+    value: string;
+  } | null>(null);
   const charactersRef = useRef(characters);
   charactersRef.current = characters;
   const failClosedEarly = characters.find((c) => c.routing === "fail_closed");
+  const routeNotSet =
+    characters.find((c) => c.tier === "Active" && !c.pool_id) !== undefined;
   const chromeView =
+    nameForm !== null ||
+    (routeNotSet && view === null) ||
     view !== null ||
     confirmation !== null ||
     edge !== null ||
@@ -560,6 +584,9 @@ export function App() {
     if (!inTauri) return;
     void invoke<RosterDto>("roster_snapshot")
       .then(applySnapshot)
+      .catch(() => {});
+    void invoke<Pool[]>("pools_snapshot")
+      .then(setPools)
       .catch(() => {});
     const unlisteners = [
       listen<TelemetryDto>("telemetry", (event) => {
@@ -715,6 +742,11 @@ export function App() {
   const runAction = useCallback(
     (action: TierAction, id: string) => {
       setMenu(null);
+      if (action === "rename") {
+        const target = characters.find((c) => c.id === id);
+        setNameForm({ mode: "rename", id, value: target?.name ?? "" });
+        return;
+      }
       if (action === "remove") {
         const target = characters.find((c) => c.id === id);
         setConfirmation({
@@ -759,32 +791,96 @@ export function App() {
     setMenu((prev) => (prev?.id === id ? null : { id, up }));
   }, []);
 
-  const addCharacter = useCallback(() => {
-    setMenu(null);
-    if (!inTauri) {
-      seqRef.current += 1;
-      const seq = seqRef.current;
-      const id = `c-preview-${seq}`;
-      setCharacters((prev) => {
-        const added: Character = {
-          id,
-          name: "New character",
-          tier: "Discarded",
-          ram_bytes: null,
-          latency_ms: null,
-          routing: "standby",
-          last_used: seq,
-        };
-        const result = previewTransition([...prev, added], "select", id, seq);
-        if (result.notice) setNotice(result.notice);
-        return result.chars;
-      });
-      return;
+  const addCharacter = useCallback(
+    (name: string) => {
+      setMenu(null);
+      if (!inTauri) {
+        seqRef.current += 1;
+        const seq = seqRef.current;
+        const id = `c-preview-${seq}`;
+        setCharacters((prev) => {
+          const added: Character = {
+            id,
+            name: name.trim() || "New character",
+            tier: "Discarded",
+            ram_bytes: null,
+            latency_ms: null,
+            routing: "standby",
+            pool_id: null,
+            pool_name: null,
+            last_used: seq,
+          };
+          const result = previewTransition([...prev, added], "select", id, seq);
+          if (result.notice) setNotice(result.notice);
+          return result.chars;
+        });
+        return;
+      }
+      void invoke<RosterDto>("add_character", { name })
+        .then(applySnapshot)
+        .catch(() => {});
+    },
+    [applySnapshot],
+  );
+
+  const submitNameForm = useCallback(() => {
+    if (!nameForm) return;
+    const value = nameForm.value.trim();
+    if (nameForm.mode === "add") {
+      addCharacter(value || "New character");
+    } else if (nameForm.id && value) {
+      if (!inTauri) {
+        setCharacters((prev) =>
+          prev.map((c) => (c.id === nameForm.id ? { ...c, name: value } : c)),
+        );
+      } else {
+        void invoke<RosterDto>("rename_character", {
+          id: nameForm.id,
+          name: value,
+        })
+          .then(applySnapshot)
+          .catch(() => {});
+      }
     }
-    void invoke<RosterDto>("add_character", { name: "New character" })
-      .then(applySnapshot)
+    setNameForm(null);
+    setView(null);
+  }, [nameForm, addCharacter, applySnapshot]);
+
+  const importPool = useCallback(
+    async (name: string, confText: string): Promise<string | null> => {
+      if (!inTauri) return "Import needs the Lobby app.";
+      try {
+        setPools(await invoke<Pool[]>("import_pool", { name, confText }));
+        return null;
+      } catch (error) {
+        return String(error);
+      }
+    },
+    [],
+  );
+
+  const assignPool = useCallback(
+    (poolId: string | null) => {
+      const target = charactersRef.current.find((c) => c.tier === "Active");
+      if (!target || !inTauri) return;
+      void invoke<RosterDto>("assign_pool", { id: target.id, poolId })
+        .then((dto) => {
+          applySnapshot(dto);
+          void invoke<Pool[]>("pools_snapshot")
+            .then(setPools)
+            .catch(() => {});
+        })
+        .catch(() => {});
+    },
+    [applySnapshot],
+  );
+
+  const removePool = useCallback((poolId: string) => {
+    if (!inTauri) return;
+    void invoke<Pool[]>("remove_pool", { poolId })
+      .then(setPools)
       .catch(() => {});
-  }, [applySnapshot]);
+  }, []);
 
   const activeIndex = characters.findIndex((c) => c.tier === "Active");
   const active = activeIndex >= 0 ? characters[activeIndex] : undefined;
@@ -978,7 +1074,7 @@ export function App() {
             type="button"
             className="pressable w-full border border-transparent px-3 py-2 text-left text-ink2 transition-colors duration-150 hover:bg-hover hover:text-ink1"
             style={{ borderRadius: "var(--r-md)" }}
-            onClick={addCharacter}
+            onClick={() => setNameForm({ mode: "add", value: "" })}
           >
             + New Character
           </button>
@@ -1207,7 +1303,92 @@ export function App() {
             </div>
             {chromeView ? (
               <section className="scroll-paper mx-auto h-[calc(100%-var(--infobar-h))] max-w-[var(--content-max-w)] overflow-y-auto px-6 py-4">
-                {confirmation ? (
+                {nameForm ? (
+                  <section
+                    aria-label={
+                      nameForm.mode === "add"
+                        ? "New Character"
+                        : "Rename Character"
+                    }
+                  >
+                    <h1 className="heading-shadow text-[15px] font-semibold tracking-[-0.014em]">
+                      {nameForm.mode === "add"
+                        ? "New Character"
+                        : "Rename Character"}
+                    </h1>
+                    <p className="pt-2 text-ink2">
+                      {nameForm.mode === "add"
+                        ? "Name this Character. You assign its route next in Proxy Pools."
+                        : "The session and route stay exactly as they are."}
+                    </p>
+                    <label className="sr-only" htmlFor="character-name">
+                      Character name
+                    </label>
+                    <input
+                      id="character-name"
+                      className="chrome-input mt-4 w-full max-w-[420px] px-3 py-2 text-ink1"
+                      value={nameForm.value}
+                      onChange={(e) =>
+                        setNameForm({ ...nameForm, value: e.target.value })
+                      }
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") submitNameForm();
+                        if (e.key === "Escape") setNameForm(null);
+                      }}
+                    />
+                    <div className="flex gap-2 pt-5">
+                      <button
+                        type="button"
+                        className="chrome-button-primary pressable px-4 py-2"
+                        onClick={submitNameForm}
+                      >
+                        {nameForm.mode === "add"
+                          ? "Add Character"
+                          : "Save name"}
+                      </button>
+                      <button
+                        type="button"
+                        className="chrome-button pressable px-4 py-2 text-ink1"
+                        onClick={() => setNameForm(null)}
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </section>
+                ) : routeNotSet &&
+                  view === null &&
+                  !confirmation &&
+                  !edge &&
+                  !wakingId &&
+                  characters.length > 0 ? (
+                  <section aria-label="Route not set up">
+                    <h1 className="heading-shadow text-[15px] font-semibold tracking-[-0.014em]">
+                      Route not set up
+                    </h1>
+                    <p className="pt-2 text-ink2">
+                      {active?.name ?? "This Character"} has no route yet, so
+                      Lobby keeps its traffic blocked instead of loading the
+                      page directly. Import your Proton .conf in Proxy Pools and
+                      assign it, or explicitly choose Direct.
+                    </p>
+                    <div className="flex gap-2 pt-5">
+                      <button
+                        type="button"
+                        className="chrome-button-primary pressable px-4 py-2"
+                        onClick={() => setView("pools")}
+                      >
+                        Open Proxy Pools
+                      </button>
+                      <button
+                        type="button"
+                        className="chrome-button pressable px-4 py-2 text-ink1"
+                        onClick={() => assignPool("direct")}
+                      >
+                        Use Direct
+                      </button>
+                    </div>
+                  </section>
+                ) : confirmation ? (
                   <ConfirmationView
                     confirmation={confirmation}
                     onCancel={() => setConfirmation(null)}
@@ -1333,7 +1514,7 @@ export function App() {
                   />
                 ) : characters.length === 0 && view === null ? (
                   <EmptyRosterView
-                    onAdd={addCharacter}
+                    onAdd={() => setNameForm({ mode: "add", value: "" })}
                     onPools={() => setView("pools")}
                   />
                 ) : view === "settings" ? (
@@ -1357,22 +1538,12 @@ export function App() {
                   />
                 ) : view === "pools" ? (
                   <PoolsView
+                    pools={pools}
+                    activeName={active?.name ?? null}
+                    onImport={importPool}
+                    onAssign={assignPool}
+                    onRemovePool={removePool}
                     leakState={qa === "leak-failed" ? "failed" : "unverified"}
-                    onKickSlot={(pool) => {
-                      // P1-1 guard: holder != target, always. A
-                      // destructive confirmation must never be
-                      // ambiguous about who loses the tunnel.
-                      const holder = characters.find(
-                        (c) => c.tier === "Warm" && c.id !== active?.id,
-                      );
-                      if (!active || !holder || holder.id === active.id) {
-                        setNotice(
-                          "Proton slot is free; no Character loses a tunnel",
-                        );
-                        return;
-                      }
-                      setEdge({ kind: "kick", pool });
-                    }}
                     onSuspendActive={
                       active
                         ? () => runActionConfirmed("suspend", active.id)

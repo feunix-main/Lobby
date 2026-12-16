@@ -14,9 +14,8 @@ import {
  * Dropdowns are the custom .cselect only (zero native select) and
  * live only inside chrome views, never over a visible account
  * webview. Copy follows EDGE-STATES.md where it applies; routing
- * assignment lands with the vault, so pool actions here are local
- * state only and every pool reads Standby (zero traffic, latency
- * null). The routing engine itself (lobby-netd, single Proton
+ * assignment is explicit per Character; importing alone sends
+ * zero traffic. The routing engine (lobby-netd, single Proton
  * slot, fail-closed) is live behind each Character endpoint.
  */
 
@@ -416,96 +415,75 @@ export function SettingsView({
   );
 }
 
-interface Pool {
+export interface Pool {
   id: string;
   name: string;
   kind: string;
-  status: string;
+  assigned_to: string | null;
 }
 
-const POOL_SEED: Pool[] = [
-  { id: "p-1", name: "Proton Free NL", kind: "WireGuard", status: "Standby" },
-  { id: "p-2", name: "Proton Free JP", kind: "WireGuard", status: "Standby" },
-  { id: "p-3", name: "Direct", kind: "No proxy", status: "Standby" },
-];
-
+/** Real pools from the host: import persists sealed, assignment
+ * is explicit per Character, importing alone sends zero traffic.
+ * Direct is an explicit choice, never a fallback. */
 export function PoolsView({
+  pools,
+  activeName,
+  onImport,
+  onAssign,
+  onRemovePool,
   leakState = "unverified",
-  onKickSlot,
   onSuspendActive,
 }: {
+  pools: Pool[];
+  activeName: string | null;
+  onImport: (name: string, confText: string) => Promise<string | null>;
+  onAssign: (poolId: string | null) => void;
+  onRemovePool: (poolId: string) => void;
   leakState?: LeakState;
-  onKickSlot: (poolName: string) => void;
   onSuspendActive: (() => void) | null;
 }) {
-  const [mode, setMode] = useState("wireguard");
-  const [pools, setPools] = useState<Pool[]>(POOL_SEED);
   const [leak, setLeak] = useState<LeakState>(leakState);
   const [importError, setImportError] = useState<string | null>(null);
-  const [duplicate, setDuplicate] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
 
-  // Section 2: atomic import, safe cause only, never key values.
-  // A config enters the pool only after both sections parse; a
-  // failed file never reaches Standby and triggers no traffic.
   const importFile = async (file: File) => {
     const text = await file.text();
     const name = file.name.replace(/\.conf$/i, "");
-    if (!text.includes("[Interface]") || !text.includes("[Peer]")) {
-      setDuplicate(null);
-      setImportError(
-        "This file is not a WireGuard config Lobby can read. The [Interface] or [Peer] section was not found.",
-      );
-      return;
-    }
-    const existing = pools.find((pool) => pool.name === name);
-    if (existing) {
+    const error = await onImport(name, text);
+    if (error) {
+      setNotice(null);
+      setImportError(error);
+    } else {
       setImportError(null);
-      setDuplicate(existing.name);
-      return;
+      setNotice(
+        `${name} imported and saved. Assign it to a Character to connect.`,
+      );
     }
-    setImportError(null);
-    setDuplicate(null);
-    setPools((prev) => [
-      ...prev,
-      {
-        id: `p-${prev.length + 1}`,
-        name,
-        kind: "WireGuard",
-        status: "Standby",
-      },
-    ]);
   };
+  const rows: Pool[] = [
+    ...pools,
+    { id: "direct", name: "Direct", kind: "direct", assigned_to: null },
+  ];
   return (
     <section aria-label="Proxy Pools">
       <h1 className="heading-shadow text-[15px] font-semibold tracking-[-0.014em]">
         Proxy Pools
       </h1>
       <p className="pt-1 text-ink3">
-        Every pool is Standby: zero traffic, latency null, no background health
-        check. A pool only connects from an explicit click, and a dropped tunnel
-        pauses the session instead of falling back to Direct.
+        Import a WireGuard .conf once; it is saved sealed on this PC. Nothing
+        connects until you assign a pool to a Character. Proton Free allows one
+        active slot; a dropped tunnel pauses the session instead of falling back
+        to Direct.
       </p>
-      <div className="pt-3">
-        <Row
-          title="Default routing"
-          hint="Applied per Character; Proton Free allows one active slot."
-        >
-          <CSelect
-            label="Default routing"
-            value={mode}
-            onChange={setMode}
-            options={[
-              { value: "wireguard", label: "WireGuard (Proton Free)" },
-              { value: "http", label: "HTTP proxy" },
-              { value: "socks5", label: "SOCKS5 proxy" },
-              { value: "direct", label: "Direct" },
-            ]}
-          />
-        </Row>
-      </div>
+      {pools.length === 0 ? (
+        <p className="pt-3 text-ink2">
+          No pool yet. Import your Proton .conf below, then assign it to{" "}
+          {activeName ?? "a Character"}.
+        </p>
+      ) : null}
       <ul className="pt-2">
-        {pools.map((pool) => (
+        {rows.map((pool) => (
           <li
             key={pool.id}
             className="chrome-row flex items-center justify-between gap-4 py-3"
@@ -516,19 +494,34 @@ export function PoolsView({
                 aria-hidden="true"
               />
               <span className="truncate text-ink1">{pool.name}</span>
-              <span className="text-ink4">{pool.kind}</span>
-            </span>
-            <span className="flex items-center gap-3">
-              <span className="font-mono text-[11px] text-ink3">
-                {pool.status} · —
+              <span className="text-ink4">
+                {pool.kind === "wireguard" ? "WireGuard" : "No proxy"}
               </span>
-              {pool.kind === "WireGuard" ? (
+              {pool.assigned_to ? (
+                <span className="text-ink3">assigned</span>
+              ) : null}
+            </span>
+            <span className="flex items-center gap-2">
+              <button
+                type="button"
+                className="chrome-button pressable px-3 py-1.5 text-ink1"
+                disabled={activeName === null}
+                onClick={() => {
+                  onAssign(pool.id);
+                  setNotice(
+                    `${pool.name} assigned to ${activeName ?? "Character"}.`,
+                  );
+                }}
+              >
+                Use for {activeName ?? "Character"}
+              </button>
+              {pool.id !== "direct" ? (
                 <button
                   type="button"
-                  className="chrome-button pressable px-3 py-1.5 text-ink1"
-                  onClick={() => onKickSlot(pool.name)}
+                  className="chrome-button pressable px-3 py-1.5 text-ink2"
+                  onClick={() => onRemovePool(pool.id)}
                 >
-                  Activate
+                  Remove
                 </button>
               ) : null}
             </span>
@@ -552,71 +545,27 @@ export function PoolsView({
         <button
           type="button"
           className="chrome-button pressable px-3 py-2 text-ink1"
-          aria-describedby={importError ? "pool-import-error" : undefined}
           onClick={() => fileRef.current?.click()}
         >
           Import .conf
         </button>
-        {importError || duplicate ? (
-          <>
-            <button
-              type="button"
-              className="chrome-button pressable px-3 py-2 text-ink2"
-              onClick={() => fileRef.current?.click()}
-            >
-              Choose another file
-            </button>
-            <button
-              type="button"
-              className="chrome-button pressable px-3 py-2 text-ink2"
-              onClick={() => {
-                setImportError(null);
-                setDuplicate(null);
-              }}
-            >
-              Cancel
-            </button>
-          </>
-        ) : null}
+        <button
+          type="button"
+          className="chrome-button pressable px-3 py-2 text-ink2"
+          disabled={activeName === null}
+          onClick={() => {
+            onAssign(null);
+            setNotice(`Route cleared for ${activeName ?? "Character"}.`);
+          }}
+        >
+          Clear route
+        </button>
       </div>
+      {notice ? <p className="pt-2 text-ink2">{notice}</p> : null}
       {importError ? (
         <p id="pool-import-error" role="alert" className="pt-2 text-crimson">
           {importError}
         </p>
-      ) : null}
-      {duplicate ? (
-        <div className="pt-2">
-          <p role="alert" className="text-crimson">
-            This config is already in the pool as {duplicate}.
-          </p>
-          <div className="flex gap-2 pt-2">
-            <button
-              type="button"
-              className="chrome-button pressable px-3 py-2 text-ink1"
-              onClick={() => setDuplicate(null)}
-            >
-              View config
-            </button>
-            <button
-              type="button"
-              className="chrome-button pressable px-3 py-2 text-ink1"
-              onClick={() => {
-                setPools((prev) => [
-                  ...prev,
-                  {
-                    id: `p-${prev.length + 1}`,
-                    name: `${duplicate} copy`,
-                    kind: "WireGuard",
-                    status: "Standby",
-                  },
-                ]);
-                setDuplicate(null);
-              }}
-            >
-              Import as a copy
-            </button>
-          </div>
-        </div>
       ) : null}
       <h2 className="heading-shadow pt-6 text-[13px] font-semibold">
         Leak-check

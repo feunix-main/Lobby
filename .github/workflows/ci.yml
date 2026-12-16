@@ -105,7 +105,13 @@ jobs:
           # Lux P1/P2: holder != target guard, one Retry label,
           # full English chrome UI (no Indonesian UI strings).
           grep -q "slot_kick_is_coherent" crates/lobby-core/src/tier.rs
-          grep -q "holder.id === active.id" ui/src/App.tsx
+          grep -q "Route not set up" ui/src/App.tsx
+          grep -q "import_pool" ui/src/App.tsx
+          grep -q "assign_pool" ui/src/App.tsx
+          grep -q "rename_character" ui/src/App.tsx
+          grep -q "parse_wireguard_conf" crates/lobby-core/src/conf.rs
+          grep -q "CREATE_NO_WINDOW" src-tauri/src/netd.rs
+          ! grep -q "POOL_SEED" ui/src/chrome.tsx
           ! grep -rnE "Batal|Pembaruan|Ekspor|Mengunduh|Coba lagi|Pindah slot" ui/src
           grep -q "Enter and repeat the passphrase" ui/src/edge.tsx
       - name: lobby-core tests + clippy
@@ -176,7 +182,7 @@ jobs:
           # webview cast evidence on the Active character.
           $dataDir = Join-Path $env:APPDATA "asia.moderator.lobby"
           New-Item -ItemType Directory -Force $dataDir | Out-Null
-          Set-Content -Path (Join-Path $dataDir "roster.json") -Value '[{"id":"c-1","name":"Research","port":23100}]' -Encoding utf8
+          Set-Content -Path (Join-Path $dataDir "roster.json") -Value '[{"id":"c-1","name":"Research","port":23100,"pool_id":"direct"}]' -Encoding utf8
           $exe = Get-ChildItem -Recurse target/release -Filter "lobby.exe" | Select-Object -First 1
           $p = Start-Process $exe.FullName -PassThru -RedirectStandardError lobby-stderr.log
           # Poll for cast evidence instead of a fixed sleep: on a slow
@@ -197,15 +203,19 @@ jobs:
           while ((Get-Date) -lt $deadline) {
             if ($p.HasExited) { break }
             $log = Read-SharedLog "lobby-stderr.log"
-            if ($log -match "cast ICoreWebView2_3 ok" -and $log -match "cast ICoreWebView2_19 ok") { $evidenced = $true; break }
+            if ($log -match "cast ICoreWebView2_3 ok" -and $log -match "cast ICoreWebView2_19 ok" -and $log -match "route restored c-1 kind=direct") { $evidenced = $true; break }
             Start-Sleep -Seconds 2
           }
+          $netd = Get-Process -Name "lobby-netd" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($netd -and $netd.MainWindowHandle -ne 0) { throw "lobby-netd shows a console window (handle $($netd.MainWindowHandle))" }
+          Write-Host "lobby-netd window handle: $($netd.MainWindowHandle)"
           $exitedEarly = $p.HasExited -and -not $evidenced
           if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force; $p.WaitForExit() }
           Get-Content lobby-stderr.log
           if ($exitedEarly) { throw "lobby.exe exited early (code $($p.ExitCode)) before cast evidence" }
           if (-not (Select-String -Path lobby-stderr.log -Pattern "cast ICoreWebView2_3 ok")) { throw "ICoreWebView2_3 cast not evidenced within 90s" }
           if (-not (Select-String -Path lobby-stderr.log -Pattern "cast ICoreWebView2_19 ok")) { throw "ICoreWebView2_19 cast not evidenced within 90s" }
+          if (-not (Select-String -Path lobby-stderr.log -Pattern "route restored c-1 kind=direct")) { throw "assigned Direct route not restored at startup" }
       - name: HWND capture, dark caption proof (PrintWindow)
         shell: pwsh
         run: |

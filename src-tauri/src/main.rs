@@ -30,6 +30,28 @@ struct Character {
     /// across restarts. 0 in pre-PR4 roster files: allocated on load.
     #[serde(default)]
     port: u16,
+    /// Assigned pool id (route). None = no route set up yet:
+    /// the panel explains instead of loading blank.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pool_id: Option<String>,
+}
+
+/// A stored route pool. Key material is persisted only inside
+/// the DPAPI-protected pools file (Windows user scope), never
+/// in roster.json, logs, or DTOs.
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
+struct Pool {
+    id: String,
+    name: String,
+    route: netd::RouteConfig,
+}
+
+#[derive(serde::Serialize, Clone)]
+struct PoolDto {
+    id: String,
+    name: String,
+    kind: String,
+    assigned_to: Option<String>,
 }
 
 /// First pinned account port; allocation scans upward, always below
@@ -50,6 +72,8 @@ struct CharacterDto {
     /// zero traffic), connecting, active (tunnel handshaked),
     /// direct (explicit user choice), fail_closed (blocked).
     routing: String,
+    pool_id: Option<String>,
+    pool_name: Option<String>,
 }
 
 #[derive(serde::Serialize, Clone)]
@@ -81,6 +105,7 @@ struct HostState {
     /// Last known routing state per account from netd status.
     routing: std::collections::HashMap<String, (String, Option<u32>)>,
     netd: Option<Arc<netd::NetdClient>>,
+    pools: Vec<Pool>,
 }
 
 impl HostState {
@@ -117,6 +142,13 @@ impl HostState {
                         .get(&c.id)
                         .map(|(state, _)| state.clone())
                         .unwrap_or_else(|| "standby".to_string()),
+                    pool_id: c.pool_id.clone(),
+                    pool_name: c.pool_id.as_ref().and_then(|pid| {
+                        self.pools
+                            .iter()
+                            .find(|p| &p.id == pid)
+                            .map(|p| p.name.clone())
+                    }),
                 })
                 .collect(),
             notices,
@@ -178,6 +210,158 @@ fn load_characters(app: &tauri::AppHandle) -> Vec<Character> {
         .and_then(|path| std::fs::read_to_string(path).ok())
         .and_then(|json| serde_json::from_str::<Vec<Character>>(&json).ok())
         .unwrap_or_default()
+}
+
+fn pools_file(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
+    Ok(app
+        .path()
+        .app_data_dir()
+        .map_err(|e| e.to_string())?
+        .join("pools.json"))
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn hex_decode(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).ok())
+        .collect()
+}
+
+/// DPAPI user-scope protect (Windows). Other platforms keep the
+/// JSON as-is for development only; the product target is LTSC.
+#[cfg(windows)]
+fn protect(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::Security::Cryptography::{
+        CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+    let mut input = bytes.to_vec();
+    let in_blob = CRYPT_INTEGER_BLOB {
+        cbData: input.len() as u32,
+        pbData: input.as_mut_ptr(),
+    };
+    let mut out = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: std::ptr::null_mut(),
+    };
+    unsafe {
+        CryptProtectData(
+            &in_blob,
+            windows::core::PCWSTR::null(),
+            None,
+            None,
+            None,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out,
+        )
+        .map_err(|e| e.to_string())?;
+        let sealed = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
+        let _ = LocalFree(Some(HLOCAL(out.pbData as *mut core::ffi::c_void)));
+        Ok(sealed)
+    }
+}
+
+#[cfg(windows)]
+fn unprotect(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::Security::Cryptography::{
+        CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+    let mut input = bytes.to_vec();
+    let in_blob = CRYPT_INTEGER_BLOB {
+        cbData: input.len() as u32,
+        pbData: input.as_mut_ptr(),
+    };
+    let mut out = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: std::ptr::null_mut(),
+    };
+    unsafe {
+        CryptUnprotectData(
+            &in_blob,
+            None,
+            None,
+            None,
+            None,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out,
+        )
+        .map_err(|e| e.to_string())?;
+        let plain = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
+        let _ = LocalFree(Some(HLOCAL(out.pbData as *mut core::ffi::c_void)));
+        Ok(plain)
+    }
+}
+
+#[cfg(not(windows))]
+fn protect(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    Ok(bytes.to_vec())
+}
+
+#[cfg(not(windows))]
+fn unprotect(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    Ok(bytes.to_vec())
+}
+
+fn persist_pools(app: &tauri::AppHandle, state: &HostState) {
+    if let Ok(path) = pools_file(app) {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string(&state.pools) {
+            if let Ok(sealed) = protect(json.as_bytes()) {
+                let body = serde_json::json!({ "sealed_hex": hex_encode(&sealed) });
+                let _ = std::fs::write(path, body.to_string());
+            }
+        }
+    }
+}
+
+fn load_pools(app: &tauri::AppHandle) -> Vec<Pool> {
+    let Ok(path) = pools_file(app) else {
+        return Vec::new();
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    // Sealed form first; plain array accepted for CI seeding.
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+        if let Some(hex) = v.get("sealed_hex").and_then(|h| h.as_str()) {
+            if let Some(bytes) = hex_decode(hex) {
+                if let Ok(plain) = unprotect(&bytes) {
+                    if let Ok(pools) = serde_json::from_slice::<Vec<Pool>>(&plain) {
+                        return pools;
+                    }
+                }
+            }
+            return Vec::new();
+        }
+    }
+    serde_json::from_str::<Vec<Pool>>(&text).unwrap_or_default()
+}
+
+fn pool_dtos(state: &HostState) -> Vec<PoolDto> {
+    state
+        .pools
+        .iter()
+        .map(|p| PoolDto {
+            id: p.id.clone(),
+            name: p.name.clone(),
+            kind: p.route.kind.clone(),
+            assigned_to: state
+                .characters
+                .iter()
+                .find(|c| c.pool_id.as_deref() == Some(p.id.as_str()))
+                .map(|c| c.id.clone()),
+        })
+        .collect()
 }
 
 /// Apply core transitions to the host, demotions first so the cap
@@ -307,6 +491,7 @@ async fn add_character(
         id: id.clone(),
         name,
         port,
+        pool_id: None,
     });
     state.tokens.insert(id.clone(), netd::generate_token());
     state.routes.insert(id.clone(), netd::RouteConfig::closed());
@@ -390,6 +575,144 @@ async fn remove_character(
     let notices = apply_transitions(&app, &state, &transitions)?;
     persist(&app, &state);
     Ok(state.dto(notices))
+}
+
+#[tauri::command]
+async fn rename_character(
+    app: tauri::AppHandle,
+    host: tauri::State<'_, Host>,
+    id: String,
+    name: String,
+) -> Result<RosterDto, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("name must not be empty".to_string());
+    }
+    let mut state = lock(&host)?;
+    let Some(c) = state.characters.iter_mut().find(|c| c.id == id) else {
+        return Err(format!("unknown character {id}"));
+    };
+    c.name = trimmed.to_string();
+    persist(&app, &state);
+    Ok(state.dto(Vec::new()))
+}
+
+#[tauri::command]
+async fn pools_snapshot(host: tauri::State<'_, Host>) -> Result<Vec<PoolDto>, String> {
+    let state = lock(&host)?;
+    Ok(pool_dtos(&state))
+}
+
+/// Import a WireGuard .conf as a stored pool. Parse is atomic
+/// (lobby-core); the pool persists sealed and survives restart.
+/// Importing alone sends zero traffic: a Character must be
+/// assigned explicitly before anything connects.
+#[tauri::command]
+async fn import_pool(
+    app: tauri::AppHandle,
+    host: tauri::State<'_, Host>,
+    name: String,
+    conf_text: String,
+) -> Result<Vec<PoolDto>, String> {
+    let parsed = lobby_core::conf::parse_wireguard_conf(&conf_text)
+        .map_err(|e| format!("This file is not a WireGuard config Lobby can read ({e})."))?;
+    let name = name.trim().to_string();
+    if name.is_empty() {
+        return Err("pool name must not be empty".to_string());
+    }
+    let mut state = lock(&host)?;
+    if state.pools.iter().any(|p| p.name == name) {
+        return Err(format!("This config is already in the pool as {name}."));
+    }
+    let id = format!("p-{}", now_ms());
+    state.pools.push(Pool {
+        id,
+        name: name.clone(),
+        route: netd::RouteConfig {
+            kind: "wireguard".to_string(),
+            addr: None,
+            username: None,
+            password: None,
+            // Single-slot invariant: every WireGuard pool is
+            // treated as Proton Free (one active connection).
+            proton: true,
+            wg: Some(netd::WgConfig {
+                private_key: parsed.private_key,
+                peer_public_key: parsed.peer_public_key,
+                preshared_key: parsed.preshared_key,
+                endpoint: parsed.endpoint,
+                allowed_ips: parsed.allowed_ips,
+                addresses: parsed.addresses,
+                dns: parsed.dns,
+                keepalive_seconds: parsed.keepalive_seconds,
+            }),
+        },
+    });
+    persist_pools(&app, &state);
+    eprintln!("lobby: pool imported name={name} kind=wireguard");
+    Ok(pool_dtos(&state))
+}
+
+#[tauri::command]
+async fn remove_pool(
+    app: tauri::AppHandle,
+    host: tauri::State<'_, Host>,
+    pool_id: String,
+) -> Result<Vec<PoolDto>, String> {
+    let mut state = lock(&host)?;
+    state.pools.retain(|p| p.id != pool_id);
+    for c in state.characters.iter_mut() {
+        if c.pool_id.as_deref() == Some(pool_id.as_str()) {
+            c.pool_id = None;
+        }
+    }
+    persist_pools(&app, &state);
+    persist(&app, &state);
+    Ok(pool_dtos(&state))
+}
+
+/// Assign a stored pool (or the explicit Direct route, or none)
+/// to a Character and apply it to netd immediately. This is the
+/// only path that starts traffic for an account.
+#[tauri::command]
+async fn assign_pool(
+    app: tauri::AppHandle,
+    host: tauri::State<'_, Host>,
+    id: String,
+    pool_id: Option<String>,
+) -> Result<RosterDto, String> {
+    let route = {
+        let mut state = lock(&host)?;
+        let route = match pool_id.as_deref() {
+            None => netd::RouteConfig::closed(),
+            Some("direct") => netd::RouteConfig {
+                kind: "direct".to_string(),
+                addr: None,
+                username: None,
+                password: None,
+                proton: false,
+                wg: None,
+            },
+            Some(pid) => state
+                .pools
+                .iter()
+                .find(|p| p.id == pid)
+                .map(|p| p.route.clone())
+                .ok_or_else(|| format!("unknown pool {pid}"))?,
+        };
+        let Some(c) = state.characters.iter_mut().find(|c| c.id == id) else {
+            return Err(format!("unknown character {id}"));
+        };
+        c.pool_id = pool_id.clone();
+        state.routes.insert(id.clone(), route.clone());
+        persist(&app, &state);
+        route
+    };
+    eprintln!(
+        "lobby: route assigned {id} kind={} pool={:?}",
+        route.kind, pool_id
+    );
+    set_route(host, id, route).await
 }
 
 /// Assign an upstream route to a character (hot-swap behind the
@@ -917,9 +1240,32 @@ fn main() {
                 .iter()
                 .map(|c| (c.id.clone(), netd::generate_token()))
                 .collect();
+            let pools = load_pools(&handle);
             let routes: std::collections::HashMap<String, netd::RouteConfig> = characters
                 .iter()
-                .map(|c| (c.id.clone(), netd::RouteConfig::closed()))
+                .map(|c| {
+                    let route = match c.pool_id.as_deref() {
+                        Some("direct") => netd::RouteConfig {
+                            kind: "direct".to_string(),
+                            addr: None,
+                            username: None,
+                            password: None,
+                            proton: false,
+                            wg: None,
+                        },
+                        Some(pid) => pools
+                            .iter()
+                            .find(|p| p.id == pid)
+                            .map(|p| p.route.clone())
+                            .unwrap_or_else(netd::RouteConfig::closed),
+                        None => netd::RouteConfig::closed(),
+                    };
+                    eprintln!(
+                        "lobby: route restored {} kind={} pool={:?}",
+                        c.id, route.kind, c.pool_id
+                    );
+                    (c.id.clone(), route)
+                })
                 .collect();
             // Spawn netd and open accounts closed (standby). If the
             // sidecar is missing or an open fails, accounts read
@@ -950,6 +1296,7 @@ fn main() {
                 routes,
                 routing,
                 netd: netd_client,
+                pools,
             };
             persist(&handle, &state);
             app.manage(Host(Mutex::new(state)));
@@ -977,6 +1324,11 @@ fn main() {
             select_character,
             set_character_tier,
             remove_character,
+            rename_character,
+            pools_snapshot,
+            import_pool,
+            remove_pool,
+            assign_pool,
             set_route,
             retry_route,
             update_check,
