@@ -211,29 +211,50 @@ pub fn should_clamp(trigger: ClampTrigger, maximized: bool, minimized: bool) -> 
 /// resizes must not flood the WebView2 controller/GPU with a
 /// bounds command per event (Agy review: unthrottled bounds on
 /// every resize step likely contributed to the black screen on
-/// the Intel N100). Identical rects are dropped; changes inside
-/// `min_interval_ms` of the last applied command are deferred,
-/// and only the latest deferred rect is applied when due.
+/// the Intel N100). Identical rects are dropped outright;
+/// changes inside `min_interval_ms` of the last applied command
+/// are deferred, only the latest deferred rect applies when due,
+/// and at most one trailing-edge timer exists per gate (Gate B
+/// item 5: the host must never spawn a thread per resize event).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BoundsGate {
     last_applied: Option<Rect>,
     last_applied_ms: u64,
     pending: Option<Rect>,
+    timer_armed: bool,
+}
+
+/// What the host must do after offering a rect.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BoundsOffer {
+    /// Apply this rect now.
+    Apply(Rect),
+    /// Rect deferred to the trailing edge. `spawn_timer` is true
+    /// only for the first deferral of a burst: exactly one timer
+    /// thread per gate, however many events arrive.
+    Deferred { spawn_timer: bool },
+    /// Identical to the last applied rect: do nothing, and in
+    /// particular spawn no timer.
+    Dropped,
 }
 
 impl BoundsGate {
     pub const MIN_INTERVAL_MS: u64 = 16;
 
     pub const fn new() -> Self {
-        Self { last_applied: None, last_applied_ms: 0, pending: None }
+        Self {
+            last_applied: None,
+            last_applied_ms: 0,
+            pending: None,
+            timer_armed: false,
+        }
     }
 
-    /// Offer a rect at `now_ms`. Returns the rect to apply now,
-    /// or `None` to drop/defer it.
-    pub fn offer(&mut self, rect: Rect, now_ms: u64) -> Option<Rect> {
+    /// Offer a rect at `now_ms`.
+    pub fn offer(&mut self, rect: Rect, now_ms: u64) -> BoundsOffer {
         if self.last_applied == Some(rect) {
             self.pending = None;
-            return None;
+            return BoundsOffer::Dropped;
         }
         if self.last_applied.is_none()
             || now_ms.saturating_sub(self.last_applied_ms) >= Self::MIN_INTERVAL_MS
@@ -241,10 +262,12 @@ impl BoundsGate {
             self.last_applied = Some(rect);
             self.last_applied_ms = now_ms;
             self.pending = None;
-            Some(rect)
+            BoundsOffer::Apply(rect)
         } else {
             self.pending = Some(rect);
-            None
+            let spawn_timer = !self.timer_armed;
+            self.timer_armed = true;
+            BoundsOffer::Deferred { spawn_timer }
         }
     }
 
@@ -266,6 +289,19 @@ impl BoundsGate {
 
     pub fn has_pending(&self) -> bool {
         self.pending.is_some()
+    }
+
+    /// Timer thread bookkeeping, called under the same lock as
+    /// `offer` after each wake: returns true while a deferred
+    /// rect still needs the timer, otherwise disarms it so the
+    /// next burst spawns exactly one new timer.
+    pub fn timer_should_continue(&mut self) -> bool {
+        if self.pending.is_some() {
+            true
+        } else {
+            self.timer_armed = false;
+            false
+        }
     }
 }
 
@@ -434,12 +470,25 @@ mod tests {
         // 1920x1080 @125%: logical work 1536x825.6. Initial inner
         // height 740 + frame 39 = 779 outer: 46.6 logical px of
         // margin, so startup clamp is a no-op on Feunix's shape.
-        let work = Rect { x: 0.0, y: 0.0, width: 1536.0, height: 825.6 };
-        let outer = Rect { x: 0.0, y: 0.0, width: 1280.0, height: 779.0 };
+        let work = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 1536.0,
+            height: 825.6,
+        };
+        let outer = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 1280.0,
+            height: 779.0,
+        };
         assert_eq!(clamp_plan(outer, 1264.0, 740.0, work, 1.25), None);
         // A scale change that shrinks the work area below the
         // window still converges in one correction.
-        let small = Rect { height: 700.0, ..work };
+        let small = Rect {
+            height: 700.0,
+            ..work
+        };
         let plan = clamp_plan(outer, 1264.0, 740.0, small, 1.25).expect("one correction");
         assert_eq!(plan.inner_size, Some((1264.0, 661.0)));
     }
@@ -447,19 +496,46 @@ mod tests {
     #[test]
     fn bounds_gate_coalesces_rapid_resize() {
         let mut gate = BoundsGate::new();
-        let r = |w: f64| Rect { x: 0.0, y: 0.0, width: w, height: 600.0 };
-        assert_eq!(gate.offer(r(800.0), 0), Some(r(800.0)));
+        let r = |w: f64| Rect {
+            x: 0.0,
+            y: 0.0,
+            width: w,
+            height: 600.0,
+        };
+        assert_eq!(gate.offer(r(800.0), 0), BoundsOffer::Apply(r(800.0)));
         // 50 rapid resize events inside one interval: all deferred,
-        // only the latest survives.
+        // only the latest survives, and exactly one timer spawns
+        // for the whole burst (Gate B item 5).
+        let mut timers = 0;
         for i in 1..=50u64 {
-            assert_eq!(gate.offer(r(800.0 + i as f64), i / 5), None);
+            match gate.offer(r(800.0 + i as f64), i / 5) {
+                BoundsOffer::Deferred { spawn_timer } => {
+                    timers += u32::from(spawn_timer);
+                }
+                other => panic!("expected deferred, got {other:?}"),
+            }
         }
+        assert_eq!(timers, 1);
         assert!(gate.has_pending());
         assert_eq!(gate.poll(15), None);
         assert_eq!(gate.poll(16), Some(r(850.0)));
         assert_eq!(gate.poll(100), None);
-        // Identical rect is dropped, never re-commanded.
-        assert_eq!(gate.offer(r(850.0), 200), None);
+        assert!(!gate.timer_should_continue());
+        // Identical rect is dropped, never re-commanded, and
+        // spawns no timer however often it is offered.
+        for t in 200..300u64 {
+            assert_eq!(gate.offer(r(850.0), t), BoundsOffer::Dropped);
+        }
         assert!(!gate.has_pending());
+        // A later burst arms exactly one new timer.
+        assert_eq!(gate.offer(r(900.0), 400), BoundsOffer::Apply(r(900.0)));
+        assert_eq!(
+            gate.offer(r(901.0), 401),
+            BoundsOffer::Deferred { spawn_timer: true }
+        );
+        assert_eq!(
+            gate.offer(r(902.0), 402),
+            BoundsOffer::Deferred { spawn_timer: false }
+        );
     }
 }

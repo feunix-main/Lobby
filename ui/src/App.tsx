@@ -642,8 +642,16 @@ export function App() {
   useEffect(() => {
     const el = paperBRef.current;
     if (!el) return;
+    // Gate B item 5: coalesce resize bursts to one report per
+    // animation frame and drop identical rects, so a window drag
+    // cannot flood the host with set_airspace IPC.
+    let frame = 0;
+    let lastKey = "";
     const report = () => {
       const r = el.getBoundingClientRect();
+      const key = `${r.x}|${r.y}|${r.width}|${r.height}|${!chromeView}`;
+      if (key === lastKey) return;
+      lastKey = key;
       void invoke("set_airspace", {
         paperB: { x: r.x, y: r.y, width: r.width, height: r.height },
         visible: !chromeView,
@@ -651,13 +659,21 @@ export function App() {
         // Browser-only preview (no Tauri host): shell still renders.
       });
     };
+    const schedule = () => {
+      if (frame) return;
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        report();
+      });
+    };
     report();
-    const observer = new ResizeObserver(report);
+    const observer = new ResizeObserver(schedule);
     observer.observe(el);
-    window.addEventListener("resize", report);
+    window.addEventListener("resize", schedule);
     return () => {
+      if (frame) cancelAnimationFrame(frame);
       observer.disconnect();
-      window.removeEventListener("resize", report);
+      window.removeEventListener("resize", schedule);
     };
   }, [chromeView]);
 

@@ -308,6 +308,31 @@ impl Roster {
     }
 }
 
+/// Every pid in the process trees rooted at `roots` (roots
+/// included), from one Toolhelp snapshot. The host opens only
+/// these pids for memory counters; opening every process on the
+/// OS each telemetry poll was Gate B item 11. Cycle-safe.
+pub fn descendant_pids(
+    roots: &[u32],
+    parent_of: &HashMap<u32, u32>,
+) -> std::collections::HashSet<u32> {
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    for (pid, parent) in parent_of {
+        children.entry(*parent).or_default().push(*pid);
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut stack: Vec<u32> = roots.to_vec();
+    while let Some(pid) = stack.pop() {
+        if !seen.insert(pid) {
+            continue;
+        }
+        if let Some(kids) = children.get(&pid) {
+            stack.extend(kids.iter().copied());
+        }
+    }
+    seen
+}
+
 /// Sum `PrivateUsage` over a process tree rooted at `root_pid`.
 /// `parent_of` maps pid -> parent pid from one Toolhelp snapshot;
 /// `private_usage` maps pid -> bytes for processes that could be
@@ -497,6 +522,14 @@ mod tests {
         // Missing usage entries contribute 0, cycles cannot loop.
         let cyclic: HashMap<u32, u32> = [(10, 11), (11, 10)].into();
         assert_eq!(sum_private_usage(10, &cyclic, &usage), 150);
+    }
+    #[test]
+    fn descendant_pids_only_roots_and_their_trees() {
+        // 10 -> 11 -> 12, unrelated 99 -> 100, cycle 20 <-> 21.
+        let parents: HashMap<u32, u32> = [(11, 10), (12, 11), (100, 99), (21, 20), (20, 21)].into();
+        let got = descendant_pids(&[10, 20], &parents);
+        assert_eq!(got, [10, 11, 12, 20, 21].into_iter().collect());
+        assert!(descendant_pids(&[], &parents).is_empty());
     }
     #[test]
     fn slot_kick_holder_must_differ_from_target() {

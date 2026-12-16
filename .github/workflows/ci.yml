@@ -118,6 +118,19 @@ jobs:
           grep -q "atomic_write" src-tauri/src/main.rs
           ! grep -q "about:blank" src-tauri/src/webview_host.rs
           grep -q "parse_wireguard_conf" crates/lobby-core/src/conf.rs
+          # Gate B (no freeze): one bounds timer per webview,
+          # identical rects dropped, gates cleaned on close, Host
+          # lock released before RPC/COM, telemetry opens only
+          # account process trees.
+          grep -q "BoundsOffer::Dropped" src-tauri/src/webview_host.rs
+          grep -q "spawn_timer" crates/lobby-core/src/lib.rs
+          grep -q "gates.remove(id)" src-tauri/src/webview_host.rs
+          grep -q "requestAnimationFrame" ui/src/App.tsx
+          grep -q "plan_transitions" src-tauri/src/main.rs
+          grep -q "apply_plan" src-tauri/src/main.rs
+          ! grep -q "apply_transitions" src-tauri/src/main.rs
+          grep -q "descendant_pids" src-tauri/src/webview_host.rs
+          grep -q "telemetry opened" src-tauri/src/webview_host.rs
           grep -q "CREATE_NO_WINDOW" src-tauri/src/netd.rs
           ! grep -q "POOL_SEED" ui/src/chrome.tsx
           ! grep -rnE "Batal|Pembaruan|Ekspor|Mengunduh|Coba lagi|Pindah slot" ui/src
@@ -216,7 +229,7 @@ jobs:
           while ((Get-Date) -lt $deadline) {
             if ($p.HasExited) { break }
             $log = Read-SharedLog "lobby-stderr.log"
-            if ($log -match "cast ICoreWebView2_3 ok" -and $log -match "cast ICoreWebView2_19 ok" -and $log -match "route restored c-1 kind=direct" -and $log -match "panel load c-1 url=https://example.com/") { $evidenced = $true; break }
+            if ($log -match "cast ICoreWebView2_3 ok" -and $log -match "cast ICoreWebView2_19 ok" -and $log -match "route restored c-1 kind=direct" -and $log -match "panel load c-1 url=https://example.com/" -and $log -match "telemetry opened \d+ of \d+ processes") { $evidenced = $true; break }
             Start-Sleep -Seconds 2
           }
           $netd = Get-Process -Name "lobby-netd" -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -233,7 +246,9 @@ jobs:
           if (Test-Path (Join-Path $dataDir "accounts\c-99")) { throw "pending profile delete not completed at startup (Gate A item 3)" }
           $roster = Get-Content (Join-Path $dataDir "roster.json") -Raw | ConvertFrom-Json
           if ($roster.next_id -lt 1) { throw "next_id not persisted monotonic (Gate A item 3)" }
+          if (-not (Select-String -Path lobby-stderr.log -Pattern "telemetry opened")) { throw "telemetry process-tree filter not evidenced (Gate B item 11)" }
           Write-Host "Gate A evidence: panel URL loaded, stale profile deleted, next_id=$($roster.next_id) persisted"
+          Write-Host "Gate B evidence: telemetry opened only account process trees"
       - name: HWND capture, dark caption proof (PrintWindow)
         shell: pwsh
         run: |

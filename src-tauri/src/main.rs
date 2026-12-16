@@ -273,13 +273,18 @@ struct RosterFile {
     pending_deletes: Vec<String>,
 }
 
-fn persist(app: &tauri::AppHandle, state: &HostState) -> Result<(), String> {
-    let file = RosterFile {
+/// Snapshot taken under the Host lock so the file write itself
+/// runs after the lock is released (Gate B item 6).
+fn roster_file_snapshot(state: &HostState) -> RosterFile {
+    RosterFile {
         next_id: state.next_id,
         characters: state.characters.clone(),
         pending_deletes: state.pending_deletes.clone(),
-    };
-    let json = serde_json::to_string(&file).map_err(|e| e.to_string())?;
+    }
+}
+
+fn persist_file(app: &tauri::AppHandle, file: &RosterFile) -> Result<(), String> {
+    let json = serde_json::to_string(file).map_err(|e| e.to_string())?;
     atomic_write(&roster_file(app)?, json.as_bytes())
 }
 
@@ -408,8 +413,8 @@ fn unprotect(bytes: &[u8]) -> Result<Vec<u8>, String> {
     Ok(bytes.to_vec())
 }
 
-fn persist_pools(app: &tauri::AppHandle, state: &HostState) -> Result<(), String> {
-    let json = serde_json::to_string(&state.pools).map_err(|e| e.to_string())?;
+fn persist_pools_snapshot(app: &tauri::AppHandle, pools: &[Pool]) -> Result<(), String> {
+    let json = serde_json::to_string(pools).map_err(|e| e.to_string())?;
     let sealed = protect(json.as_bytes())?;
     let body = serde_json::json!({ "sealed_hex": hex_encode(&sealed) });
     atomic_write(&pools_file(app)?, body.to_string().as_bytes())
@@ -455,14 +460,27 @@ fn pool_dtos(state: &HostState) -> Vec<PoolDto> {
         .collect()
 }
 
-/// Apply core transitions to the host, demotions first so the cap
-/// holds at every instant, then activations. Returns notices for
-/// cap demotions.
-fn apply_transitions(
-    app: &tauri::AppHandle,
-    state: &HostState,
-    transitions: &[Transition],
-) -> Result<Vec<String>, String> {
+/// One transition with everything the host needs, snapshotted
+/// under the Host lock so applying it (WebView2 COM, window
+/// creation) never holds the lock (Gate B item 6).
+struct TransitionStep {
+    id: String,
+    to: Tier,
+    demoted_by_cap: bool,
+    name: String,
+    url: String,
+    proxy: webview_host::ProxyEndpoint,
+}
+
+struct TransitionPlan {
+    rect: Rect,
+    chrome_visible: bool,
+    steps: Vec<TransitionStep>,
+}
+
+/// Snapshot core transitions under the lock, demotions first so
+/// the cap holds at every instant, then activations.
+fn plan_transitions(state: &HostState, transitions: &[Transition]) -> TransitionPlan {
     let rect = state.airspace.unwrap_or(Rect {
         x: 277.0,
         y: 37.0,
@@ -476,30 +494,50 @@ fn apply_transitions(
         Tier::Warm => 2,
         Tier::Active => 3,
     });
-    let mut notices = Vec::new();
-    for t in ordered {
-        webview_host::apply_tier(
-            app,
-            &t.id,
-            t.to,
-            data_directory(app, &t.id)?,
-            webview_host::TierView {
-                rect,
-                chrome_visible: state.chrome_visible,
+    TransitionPlan {
+        rect,
+        chrome_visible: state.chrome_visible,
+        steps: ordered
+            .into_iter()
+            .map(|t| TransitionStep {
+                id: t.id.clone(),
+                to: t.to,
+                demoted_by_cap: t.demoted_by_cap,
+                name: state.name_of(&t.id),
                 url: state
                     .characters
                     .iter()
                     .find(|c| c.id == t.id)
                     .map(|c| c.url.clone())
                     .unwrap_or_else(default_url),
+                proxy: state.proxy_endpoint(&t.id),
+            })
+            .collect(),
+    }
+}
+
+/// Apply a snapshotted plan with no Host lock held. Returns
+/// notices for cap demotions.
+fn apply_plan(app: &tauri::AppHandle, plan: &TransitionPlan) -> Result<Vec<String>, String> {
+    let mut notices = Vec::new();
+    for step in &plan.steps {
+        webview_host::apply_tier(
+            app,
+            &step.id,
+            step.to,
+            data_directory(app, &step.id)?,
+            webview_host::TierView {
+                rect: plan.rect,
+                chrome_visible: plan.chrome_visible,
+                url: step.url.clone(),
             },
-            &state.proxy_endpoint(&t.id),
+            &step.proxy,
         )
         .map_err(|e| e.to_string())?;
-        if t.demoted_by_cap {
+        if step.demoted_by_cap {
             notices.push(format!(
                 "{} discarded to keep the 1 Active / 2 Warm limit",
-                state.name_of(&t.id)
+                step.name
             ));
         }
     }
@@ -574,48 +612,58 @@ async fn add_character(
     url: Option<String>,
 ) -> Result<RosterDto, String> {
     let url = validate_url(url.as_deref().unwrap_or(""))?;
-    let mut state = lock(&host)?;
-    state.next_id += 1;
-    let id = format!("c-{}", state.next_id);
-    let trimmed = name.trim();
-    let name = if trimmed.is_empty() {
-        "New character".to_string()
-    } else {
-        trimmed.to_string()
+    // Mutate + snapshot under the lock; the netd RPC, WebView2
+    // creation, and file write all run after it is released
+    // (Gate B item 6).
+    let (id, port, token, client, plan, snapshot) = {
+        let mut state = lock(&host)?;
+        state.next_id += 1;
+        let id = format!("c-{}", state.next_id);
+        let trimmed = name.trim();
+        let name = if trimmed.is_empty() {
+            "New character".to_string()
+        } else {
+            trimmed.to_string()
+        };
+        state
+            .roster
+            .add(&id)
+            .map_err(|e| format!("add failed: {e:?}"))?;
+        let port = allocate_port(&state.characters);
+        state.characters.push(Character {
+            id: id.clone(),
+            name,
+            port,
+            pool_id: None,
+            url,
+        });
+        let token = netd::generate_token();
+        state.tokens.insert(id.clone(), token.clone());
+        state.routes.insert(id.clone(), netd::RouteConfig::closed());
+        state
+            .routing
+            .insert(id.clone(), ("standby".to_string(), None));
+        let transitions = state
+            .roster
+            .select(&id, now_ms())
+            .map_err(|e| format!("select failed: {e:?}"))?;
+        let plan = plan_transitions(&state, &transitions);
+        let snapshot = roster_file_snapshot(&state);
+        (id, port, token, state.netd.clone(), plan, snapshot)
     };
-    state
-        .roster
-        .add(&id)
-        .map_err(|e| format!("add failed: {e:?}"))?;
-    let port = allocate_port(&state.characters);
-    state.characters.push(Character {
-        id: id.clone(),
-        name,
-        port,
-        pool_id: None,
-        url,
-    });
-    state.tokens.insert(id.clone(), netd::generate_token());
-    state.routes.insert(id.clone(), netd::RouteConfig::closed());
-    state
-        .routing
-        .insert(id.clone(), ("standby".to_string(), None));
-    if let Some(client) = state.netd.clone() {
-        let token = state.tokens.get(&id).cloned().unwrap_or_default();
-        // New account starts closed (standby, zero traffic) until a
-        // route is explicitly assigned.
-        if client.open_account(&id, port, &token, 0).is_err() {
-            state
-                .routing
-                .insert(id.clone(), ("fail_closed".to_string(), None));
-        }
+    persist_file(&app, &snapshot)?;
+    // New account starts closed (standby, zero traffic) until a
+    // route is explicitly assigned.
+    let opened = client
+        .as_ref()
+        .map(|c| c.open_account(&id, port, &token, 0).is_ok());
+    let notices = apply_plan(&app, &plan)?;
+    let mut state = lock(&host)?;
+    if opened == Some(false) {
+        state
+            .routing
+            .insert(id.clone(), ("fail_closed".to_string(), None));
     }
-    let transitions = state
-        .roster
-        .select(&id, now_ms())
-        .map_err(|e| format!("select failed: {e:?}"))?;
-    let notices = apply_transitions(&app, &state, &transitions)?;
-    persist(&app, &state)?;
     Ok(state.dto(notices))
 }
 
@@ -625,13 +673,16 @@ async fn select_character(
     host: tauri::State<'_, Host>,
     id: String,
 ) -> Result<RosterDto, String> {
-    let mut state = lock(&host)?;
-    let transitions = state
-        .roster
-        .select(&id, now_ms())
-        .map_err(|e| format!("select failed: {e:?}"))?;
-    let notices = apply_transitions(&app, &state, &transitions)?;
-    Ok(state.dto(notices))
+    let plan = {
+        let mut state = lock(&host)?;
+        let transitions = state
+            .roster
+            .select(&id, now_ms())
+            .map_err(|e| format!("select failed: {e:?}"))?;
+        plan_transitions(&state, &transitions)
+    };
+    let notices = apply_plan(&app, &plan)?;
+    Ok(lock(&host)?.dto(notices))
 }
 
 /// Explicit tier action from the roster menu: "warm", "suspend" or
@@ -643,16 +694,19 @@ async fn set_character_tier(
     id: String,
     action: String,
 ) -> Result<RosterDto, String> {
-    let mut state = lock(&host)?;
-    let transitions = match action.as_str() {
-        "warm" => state.roster.warm(&id, now_ms()),
-        "suspend" => state.roster.suspend(&id, now_ms()),
-        "discard" => state.roster.discard(&id, now_ms()),
-        other => return Err(format!("unknown tier action: {other}")),
-    }
-    .map_err(|e| format!("tier change failed: {e:?}"))?;
-    let notices = apply_transitions(&app, &state, &transitions)?;
-    Ok(state.dto(notices))
+    let plan = {
+        let mut state = lock(&host)?;
+        let transitions = match action.as_str() {
+            "warm" => state.roster.warm(&id, now_ms()),
+            "suspend" => state.roster.suspend(&id, now_ms()),
+            "discard" => state.roster.discard(&id, now_ms()),
+            other => return Err(format!("unknown tier action: {other}")),
+        }
+        .map_err(|e| format!("tier change failed: {e:?}"))?;
+        plan_transitions(&state, &transitions)
+    };
+    let notices = apply_plan(&app, &plan)?;
+    Ok(lock(&host)?.dto(notices))
 }
 
 #[tauri::command]
@@ -661,20 +715,26 @@ async fn remove_character(
     host: tauri::State<'_, Host>,
     id: String,
 ) -> Result<RosterDto, String> {
-    let mut state = lock(&host)?;
-    let transitions = state
-        .roster
-        .remove(&id, now_ms())
-        .map_err(|e| format!("remove failed: {e:?}"))?;
-    state.characters.retain(|c| c.id != id);
-    state.ram.remove(&id);
-    state.tokens.remove(&id);
-    state.routes.remove(&id);
-    state.routing.remove(&id);
-    if let Some(client) = state.netd.clone() {
+    let (client, plan) = {
+        let mut state = lock(&host)?;
+        let transitions = state
+            .roster
+            .remove(&id, now_ms())
+            .map_err(|e| format!("remove failed: {e:?}"))?;
+        state.characters.retain(|c| c.id != id);
+        state.ram.remove(&id);
+        state.tokens.remove(&id);
+        state.routes.remove(&id);
+        state.routing.remove(&id);
+        (state.netd.clone(), plan_transitions(&state, &transitions))
+    };
+    // RPC, WebView2 close, and the profile-delete retry loop all
+    // run with no Host lock held (Gate B item 6); the retry sleep
+    // alone could otherwise stall every command for 2s.
+    if let Some(client) = client {
         client.close_account(&id);
     }
-    let notices = apply_transitions(&app, &state, &transitions)?;
+    let notices = apply_plan(&app, &plan)?;
     // Delete the local session profile (item 3): the UI promises
     // it, and a leftover profile must never be inherited. WebView2
     // may hold files briefly after close, so retry, then record a
@@ -690,12 +750,16 @@ async fn remove_character(
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
     }
-    if !deleted && !state.pending_deletes.contains(&id) {
-        state.pending_deletes.push(id.clone());
-        eprintln!("lobby: profile delete pending {id}");
-    }
-    persist(&app, &state)?;
-    Ok(state.dto(notices))
+    let snapshot = {
+        let mut state = lock(&host)?;
+        if !deleted && !state.pending_deletes.contains(&id) {
+            state.pending_deletes.push(id.clone());
+            eprintln!("lobby: profile delete pending {id}");
+        }
+        roster_file_snapshot(&state)
+    };
+    persist_file(&app, &snapshot)?;
+    Ok(lock(&host)?.dto(notices))
 }
 
 #[tauri::command]
@@ -710,19 +774,22 @@ async fn rename_character(
     if trimmed.is_empty() {
         return Err("name must not be empty".to_string());
     }
-    let mut state = lock(&host)?;
-    let Some(c) = state.characters.iter_mut().find(|c| c.id == id) else {
-        return Err(format!("unknown character {id}"));
+    let validated = url.as_deref().map(validate_url).transpose()?;
+    let (target, snapshot) = {
+        let mut state = lock(&host)?;
+        let Some(c) = state.characters.iter_mut().find(|c| c.id == id) else {
+            return Err(format!("unknown character {id}"));
+        };
+        c.name = trimmed.to_string();
+        if let Some(url) = validated {
+            c.url = url;
+        }
+        (c.url.clone(), roster_file_snapshot(&state))
     };
-    c.name = trimmed.to_string();
-    if let Some(raw) = url {
-        c.url = validate_url(&raw)?;
-    }
-    let target = c.url.clone();
-    persist(&app, &state)?;
+    persist_file(&app, &snapshot)?;
     // Live panel follows the edited URL immediately.
     webview_host::navigate_account(&app, &id, &target);
-    Ok(state.dto(Vec::new()))
+    Ok(lock(&host)?.dto(Vec::new()))
 }
 
 /// Point a Character panel at its target URL (Gate A item 1).
@@ -736,14 +803,17 @@ async fn navigate_character(
     url: String,
 ) -> Result<RosterDto, String> {
     let url = validate_url(&url)?;
-    let mut state = lock(&host)?;
-    let Some(c) = state.characters.iter_mut().find(|c| c.id == id) else {
-        return Err(format!("unknown character {id}"));
+    let snapshot = {
+        let mut state = lock(&host)?;
+        let Some(c) = state.characters.iter_mut().find(|c| c.id == id) else {
+            return Err(format!("unknown character {id}"));
+        };
+        c.url = url.clone();
+        roster_file_snapshot(&state)
     };
-    c.url = url.clone();
-    persist(&app, &state)?;
+    persist_file(&app, &snapshot)?;
     webview_host::navigate_account(&app, &id, &url);
-    Ok(state.dto(Vec::new()))
+    Ok(lock(&host)?.dto(Vec::new()))
 }
 
 #[tauri::command]
@@ -769,36 +839,40 @@ async fn import_pool(
     if name.is_empty() {
         return Err("pool name must not be empty".to_string());
     }
-    let mut state = lock(&host)?;
-    if state.pools.iter().any(|p| p.name == name) {
-        return Err(format!("This config is already in the pool as {name}."));
-    }
-    let id = format!("p-{}", now_ms());
-    state.pools.push(Pool {
-        id,
-        name: name.clone(),
-        route: netd::RouteConfig {
-            kind: "wireguard".to_string(),
-            addr: None,
-            username: None,
-            password: None,
-            // Single-slot invariant: every WireGuard pool is
-            // treated as Proton Free (one active connection).
-            proton: true,
-            wg: Some(netd::WgConfig {
-                private_key: parsed.private_key,
-                peer_public_key: parsed.peer_public_key,
-                preshared_key: parsed.preshared_key,
-                endpoint: parsed.endpoint,
-                allowed_ips: parsed.allowed_ips,
-                addresses: parsed.addresses,
-                dns: parsed.dns,
-                keepalive_seconds: parsed.keepalive_seconds,
-            }),
-        },
-    });
-    persist_pools(&app, &state)?;
+    let pools = {
+        let mut state = lock(&host)?;
+        if state.pools.iter().any(|p| p.name == name) {
+            return Err(format!("This config is already in the pool as {name}."));
+        }
+        let id = format!("p-{}", now_ms());
+        state.pools.push(Pool {
+            id,
+            name: name.clone(),
+            route: netd::RouteConfig {
+                kind: "wireguard".to_string(),
+                addr: None,
+                username: None,
+                password: None,
+                // Single-slot invariant: every WireGuard pool is
+                // treated as Proton Free (one active connection).
+                proton: true,
+                wg: Some(netd::WgConfig {
+                    private_key: parsed.private_key,
+                    peer_public_key: parsed.peer_public_key,
+                    preshared_key: parsed.preshared_key,
+                    endpoint: parsed.endpoint,
+                    allowed_ips: parsed.allowed_ips,
+                    addresses: parsed.addresses,
+                    dns: parsed.dns,
+                    keepalive_seconds: parsed.keepalive_seconds,
+                }),
+            },
+        });
+        state.pools.clone()
+    };
+    persist_pools_snapshot(&app, &pools)?;
     eprintln!("lobby: pool imported name={name} kind=wireguard");
+    let state = lock(&host)?;
     Ok(pool_dtos(&state))
 }
 
@@ -808,7 +882,7 @@ async fn remove_pool(
     host: tauri::State<'_, Host>,
     pool_id: String,
 ) -> Result<Vec<PoolDto>, String> {
-    let (client, affected) = {
+    let (client, affected, pools, snapshot) = {
         let mut state = lock(&host)?;
         if !state.pools.iter().any(|p| p.id == pool_id) {
             return Err(format!("unknown pool {pool_id}"));
@@ -833,10 +907,15 @@ async fn remove_pool(
             }
         }
         state.pools.retain(|p| p.id != pool_id);
-        persist_pools(&app, &state)?;
-        persist(&app, &state)?;
-        (state.netd.clone(), affected)
+        (
+            state.netd.clone(),
+            affected,
+            state.pools.clone(),
+            roster_file_snapshot(&state),
+        )
     };
+    persist_pools_snapshot(&app, &pools)?;
+    persist_file(&app, &snapshot)?;
     if let Some(client) = client {
         for id in &affected {
             client
@@ -859,7 +938,7 @@ async fn assign_pool(
     id: String,
     pool_id: Option<String>,
 ) -> Result<RosterDto, String> {
-    let route = {
+    let (route, snapshot) = {
         let mut state = lock(&host)?;
         let route = match pool_id.as_deref() {
             None => netd::RouteConfig::closed(),
@@ -883,9 +962,9 @@ async fn assign_pool(
         };
         c.pool_id = pool_id.clone();
         state.routes.insert(id.clone(), route.clone());
-        persist(&app, &state)?;
-        route
+        (route, roster_file_snapshot(&state))
     };
+    persist_file(&app, &snapshot)?;
     eprintln!(
         "lobby: route assigned {id} kind={} pool={:?}",
         route.kind, pool_id
@@ -979,14 +1058,31 @@ async fn set_airspace(
         width: snap_logical(rect.width, scale),
         height: snap_logical(rect.height, scale),
     };
-    let mut state = lock(&host)?;
-    state.airspace = Some(snapped);
-    state.chrome_visible = !visible;
+    // Snapshot under the lock; WebView2 creation/bounds run
+    // after it is released (Gate B item 6). This command fires
+    // on every resize report, so it must never stall the lock.
+    let active = {
+        let mut state = lock(&host)?;
+        state.airspace = Some(snapped);
+        state.chrome_visible = !visible;
+        state.roster.active_id().map(|id| {
+            (
+                id.to_string(),
+                state.chrome_visible,
+                state
+                    .characters
+                    .iter()
+                    .find(|c| c.id == id)
+                    .map(|c| c.url.clone())
+                    .unwrap_or_else(default_url),
+                state.proxy_endpoint(id),
+            )
+        })
+    };
     // First airspace report creates the Active character webview;
     // later reports only move/resize and toggle visibility, so
     // pages never reflow on chrome-view switches.
-    let active = state.roster.active_id().map(str::to_string);
-    if let Some(id) = active {
+    if let Some((id, chrome_visible, url, proxy)) = active {
         if webview_host::has_account_webview(&app, &id) {
             webview_host::set_account_bounds(&app, &id, snapped).map_err(|e| e.to_string())?;
             webview_host::set_account_visible(&app, &id, visible).map_err(|e| e.to_string())?;
@@ -998,15 +1094,10 @@ async fn set_airspace(
                 data_directory(&app, &id)?,
                 webview_host::TierView {
                     rect: snapped,
-                    chrome_visible: state.chrome_visible,
-                    url: state
-                        .characters
-                        .iter()
-                        .find(|c| c.id == id)
-                        .map(|c| c.url.clone())
-                        .unwrap_or_else(default_url),
+                    chrome_visible,
+                    url,
                 },
-                &state.proxy_endpoint(&id),
+                &proxy,
             )
             .map_err(|e| e.to_string())?;
         }
@@ -1128,11 +1219,12 @@ fn spawn_telemetry(app: tauri::AppHandle) {
     std::thread::spawn(move || loop {
         std::thread::sleep(TELEMETRY_INTERVAL);
         let host = app.state::<Host>();
-        let (ids, expired) = {
+        let (ids, expired_plan) = {
             let Ok(mut state) = host.0.lock() else {
                 continue;
             };
             let expired = state.roster.expire_suspended(now_ms());
+            let expired_plan = plan_transitions(&state, &expired);
             let ids: Vec<String> = state
                 .characters
                 .iter()
@@ -1144,17 +1236,15 @@ fn spawn_telemetry(app: tauri::AppHandle) {
                 })
                 .map(|c| c.id.clone())
                 .collect();
-            (ids, expired)
+            (ids, expired_plan)
         };
-        if !expired.is_empty() {
-            let notices = {
-                let Ok(state) = host.0.lock() else { continue };
-                match apply_transitions(&app, &state, &expired) {
-                    Ok(n) => n,
-                    Err(e) => {
-                        eprintln!("lobby: suspend expiry apply failed: {e}");
-                        Vec::new()
-                    }
+        if !expired_plan.steps.is_empty() {
+            // Applied with no Host lock held (Gate B item 6).
+            let notices = match apply_plan(&app, &expired_plan) {
+                Ok(n) => n,
+                Err(e) => {
+                    eprintln!("lobby: suspend expiry apply failed: {e}");
+                    Vec::new()
                 }
             };
             if let Ok(state) = host.0.lock() {
@@ -1493,7 +1583,7 @@ fn main() {
                 pools,
                 pending_deletes,
             };
-            if let Err(e) = persist(&handle, &state) {
+            if let Err(e) = persist_file(&handle, &roster_file_snapshot(&state)) {
                 eprintln!("lobby: startup persist failed: {e}");
             }
             app.manage(Host(Mutex::new(state)));
