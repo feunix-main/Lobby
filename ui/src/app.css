@@ -244,71 +244,8 @@ body::after {
   box-shadow: var(--shadow-menu);
 }
 
-/* PR3 chrome views: .cselect, switch, rows, buttons.
-   Smoked stone-glass, no backdrop-filter, tokens only. */
-.cselect-trigger {
-  min-width: 220px;
-  background: var(--stone-slab);
-  border: 1px solid var(--line2);
-  border-radius: var(--r-md);
-  box-shadow: var(--shadow-well);
-  transition: border-color 150ms var(--ease-out);
-}
-.cselect-trigger:hover,
-.cselect-trigger:focus-visible,
-.cselect-trigger[aria-expanded="true"] {
-  border-color: var(--accent);
-}
-.cselect-chevron {
-  transition: transform 160ms var(--ease-out);
-}
-.cselect-popover {
-  background: var(--surface2);
-  border: 1px solid var(--line2);
-  border-radius: var(--r-md);
-  box-shadow: var(--shadow-menu);
-}
-.cselect-option {
-  border-radius: var(--r-sm);
-  transition: background-color 120ms var(--ease-out);
-}
-.cselect-option:hover,
-.cselect-option:focus-visible {
-  background: var(--hover);
-}
-.cselect-option-selected {
-  background: rgba(198, 168, 142, 0.14);
-}
-.switch {
-  position: relative;
-  width: 38px;
-  height: 22px;
-  border-radius: 11px;
-  background: var(--stone-slab);
-  border: 1px solid var(--line2);
-  box-shadow: var(--shadow-well);
-  transition: background-color 180ms var(--ease-out);
-}
-.switch-on {
-  background: rgba(198, 168, 142, 0.28);
-}
-.switch-knob {
-  position: absolute;
-  top: 50%;
-  left: 2px;
-  width: 16px;
-  height: 16px;
-  border-radius: 8px;
-  background: var(--ink3);
-  transform: translateY(-50%);
-  transition:
-    transform 180ms var(--ease-out),
-    background-color 180ms var(--ease-out);
-}
-.switch-on .switch-knob {
-  background: var(--champagne);
-  transform: translate(16px, -50%);
-}
+/* Chrome views: rows, buttons, inputs. Smoked stone-glass,
+   no backdrop-filter, tokens only. */
 .chrome-row {
   border-bottom: 1px solid var(--line);
 }
@@ -364,14 +301,9 @@ body::after {
   }
 }
 
-/* Inline routine feedback crossfade (DESIGN.md section 4). */
-.inline-feedback {
-  animation: info-bar-text 120ms var(--ease-out);
-}
-
-/* Info-bar action (PR5 carried note): hover and keyboard focus
-   are visible on the plum strip, border stays constant so the
-   strip never pops or reflows. */
+/* Top-band action: hover and keyboard focus are visible on
+   the plum band, border stays constant so the band never pops
+   or reflows. */
 .info-bar-action {
   transition:
     background-color 150ms var(--ease-out),

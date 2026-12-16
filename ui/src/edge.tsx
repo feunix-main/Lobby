@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef } from "react";
 
 /**
  * PR5 edge states (EDGE-STATES.md sections 1-9 plus addendum
@@ -187,8 +187,8 @@ export function EmptyRosterView({
     <EdgeShell title="No Characters yet">
       <p className="pt-2 text-ink2">
         Add a Character to begin, then set up its proxy pool. Removing every
-        Character returns to this same view; the saved vault and configs do not
-        change.
+        Character returns to this same view; the saved Characters and configs do
+        not change.
       </p>
       <div className="flex flex-wrap gap-2 pt-5">
         <Primary onClick={onAdd}>+ New Character</Primary>
@@ -367,187 +367,6 @@ export function ExternalLinkView({
   );
 }
 
-/** A3: vault export with passphrase + repeat, inline error. */
-export function VaultExportView({
-  onExport,
-  onCancel,
-}: {
-  onExport: (passphrase: string) => void;
-  onCancel: () => void;
-}) {
-  const [passphrase, setPassphrase] = useState("");
-  const [repeat, setRepeat] = useState("");
-  const [error, setError] = useState<string | null>(null);
-  const submit = () => {
-    if (passphrase.length === 0) {
-      setError("Passphrase must not be empty.");
-      return;
-    }
-    if (passphrase !== repeat) {
-      setError("Passphrase and its repeat do not match.");
-      return;
-    }
-    onExport(passphrase);
-  };
-  return (
-    <EdgeShell title="Export vault">
-      <p className="pt-2 text-ink2">
-        The vault file contains your Characters and proxy configs, locked with
-        the passphrase you set here. Anyone with the file and its passphrase can
-        open its contents.
-      </p>
-      <div className="flex flex-col gap-2 pt-4">
-        <label className="sr-only" htmlFor="vault-export-passphrase">
-          Vault passphrase
-        </label>
-        <input
-          id="vault-export-passphrase"
-          type="password"
-          value={passphrase}
-          onChange={(e) => setPassphrase(e.target.value)}
-          placeholder="Passphrase"
-          aria-describedby={error ? "vault-export-error" : undefined}
-          className="chrome-input max-w-[320px] px-3 py-2 text-ink1"
-        />
-        <label className="sr-only" htmlFor="vault-export-repeat">
-          Repeat vault passphrase
-        </label>
-        <input
-          id="vault-export-repeat"
-          type="password"
-          value={repeat}
-          onChange={(e) => setRepeat(e.target.value)}
-          placeholder="Repeat passphrase"
-          aria-describedby={error ? "vault-export-error" : undefined}
-          className="chrome-input max-w-[320px] px-3 py-2 text-ink1"
-        />
-      </div>
-      {error ? (
-        <p id="vault-export-error" role="alert" className="pt-2 text-crimson">
-          {error}
-        </p>
-      ) : null}
-      {passphrase.length === 0 || repeat.length === 0 ? (
-        <p className="pt-2 text-[12px] text-ink4">
-          Enter and repeat the passphrase to enable export.
-        </p>
-      ) : passphrase !== repeat ? (
-        <p className="pt-2 text-[12px] text-ink4">
-          Passphrase and its repeat must match to enable export.
-        </p>
-      ) : null}
-      <div className="flex gap-2 pt-5">
-        <Primary
-          onClick={submit}
-          disabled={
-            passphrase.length === 0 ||
-            repeat.length === 0 ||
-            passphrase !== repeat
-          }
-        >
-          Export vault
-        </Primary>
-        <Secondary onClick={onCancel} autoFocus>
-          Cancel
-        </Secondary>
-      </div>
-    </EdgeShell>
-  );
-}
-
-/** A4: vault import replace confirmation (passphrase error
- * itself stays section 3, inline in Settings). */
-export function VaultImportView({
-  characterCount,
-  configCount,
-  onConfirm,
-  onCancel,
-}: {
-  characterCount: number;
-  configCount: number;
-  onConfirm: () => void;
-  onCancel: () => void;
-}) {
-  return (
-    <EdgeShell title="Import this vault?">
-      <p className="pt-2 text-ink2">
-        This file contains {characterCount} Characters and {configCount}{" "}
-        configs. The current vault is replaced only after the import fully
-        succeeds. If it fails, the current vault does not change.
-      </p>
-      <div className="flex gap-2 pt-5">
-        <Primary onClick={onConfirm}>Import and replace</Primary>
-        <Secondary onClick={onCancel} autoFocus>
-          Cancel
-        </Secondary>
-      </div>
-    </EdgeShell>
-  );
-}
-
-/** Section 5: leak-check, three distinct states. A stale or
- * unverified result is never shown as safe, and the real IP
- * never appears on this surface. */
-export type LeakState = "failed" | "unverified" | "passed";
-
-export function LeakCheckRow({
-  state,
-  path,
-  checkedAt,
-  onRun,
-  onPools,
-  onSuspend,
-}: {
-  state: LeakState;
-  path: string;
-  checkedAt: string | null;
-  onRun: () => void;
-  onPools: () => void;
-  onSuspend: (() => void) | null;
-}) {
-  const label =
-    state === "failed"
-      ? "Leak check failed"
-      : state === "passed"
-        ? `Leak check passed${checkedAt ? ` · ${checkedAt}` : ""}`
-        : "Not verified yet";
-  return (
-    <div className="chrome-row py-3">
-      <p className="flex items-center gap-2">
-        <span
-          className={`inline-block h-[5px] w-[5px] shrink-0 rotate-45 ${
-            state === "failed"
-              ? "bg-crimson"
-              : state === "passed"
-                ? "bg-emerald"
-                : "border border-ink4"
-          }`}
-          aria-hidden="true"
-        />
-        <span className={state === "failed" ? "text-crimson" : "text-ink2"}>
-          {label}
-        </span>
-        <span className="text-ink4">{path}</span>
-      </p>
-      {state === "failed" ? (
-        <p className="pt-1 text-ink3">
-          The {path} route was detected outside the tunnel. Detail lives only in
-          Logs, opened explicitly.
-        </p>
-      ) : null}
-      <div className="flex flex-wrap gap-2 pt-3">
-        <Secondary onClick={onRun}>Run leak check again</Secondary>
-        <Secondary onClick={onPools}>Open Proxy Pools</Secondary>
-        {onSuspend ? (
-          <Secondary onClick={onSuspend}>
-            Suspend Character until fixed
-          </Secondary>
-        ) : null}
-      </div>
-    </div>
-  );
-}
-
 /** Section 6: updater states on one calm chrome surface.
  * Minisign verification failure never offers install-anyway,
  * and restart is never automatic. */
@@ -563,7 +382,6 @@ export function UpdateRow({
   onDownload,
   onLater,
   onRetry,
-  onLog,
   onRestart,
   onCheck,
 }: {
@@ -571,7 +389,6 @@ export function UpdateRow({
   onDownload: () => void;
   onLater: () => void;
   onRetry: () => void;
-  onLog: () => void;
   onRestart: () => void;
   onCheck: () => void;
 }) {
@@ -611,7 +428,6 @@ export function UpdateRow({
             Update not verified — not installed.
           </span>
           <Secondary onClick={onRetry}>Try again</Secondary>
-          <Secondary onClick={onLog}>View log</Secondary>
         </div>
       ) : null}
       {state.kind === "ready" ? (

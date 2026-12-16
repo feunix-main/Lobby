@@ -28,22 +28,21 @@ CI hash assertion unchanged).
 - Warm cap (section 1): an explicit third Warm asks first in
   a full-area view naming both Warm Characters with RAM; no
   automatic LRU choice on this path. Select-path demotions
-  still notify in the info-bar strip.
+  still notify in the top Page A band.
 - Pool import (section 2): real `.conf` file read, atomic,
   safe cause only, duplicate state with View config / Import
   as a copy, Choose another file / Cancel. A failed config
   never reaches Standby and triggers no traffic.
-- Vault (section 3 / A3 / A4): export passphrase + repeat
-  with inline errors; import replace confirmation naming
-  counts; passphrase error is the single section-3 message,
-  rate-limit copy after three attempts with the button
-  disabled and the reason readable.
-- Leak-check (section 5): failed / unverified / passed are
-  three distinct labels with a micro-diamond; unverified is
-  never shown as safe and no real IP appears on the surface.
+- Vault and leak-check (Gate D, 2026-12-16): the PR5 surfaces
+  were stubs that claimed success without doing anything, so
+  they were removed. Settings and Proxy Pools now say plainly
+  that vault export/import and leak check are not implemented
+  yet; no passphrase is collected and no result is shown as
+  safe. Logs likewise says it is not implemented and records
+  nothing, instead of showing invented lines.
 - Updater (section 6): available / downloading with percent
   / verification-failed / ready-to-restart on the Settings
-  surface, mirrored as a single-action info-bar state while
+  surface, mirrored as a single-action top-band state while
   Settings is closed. `tauri-plugin-updater` minisign
   verification is mandatory; there is no install-anyway path
   and restart is never automatic. No signing keys exist yet:

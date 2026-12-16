@@ -23,6 +23,18 @@ The `ci` and `spike01-windows` workflows run on every pull request
 (no path filter), so their checks can be ruleset-required without
 deadlocking documentation-only pull requests.
 
+## Content Security Policy
+
+The Lobby shell runs under a strict CSP (`app.security.csp` in
+`src-tauri/tauri.conf.json`): `default-src 'none'`, scripts and
+fonts from the bundle only, images from the bundle plus `data:`
+(the grain veil), styles from the bundle plus inline style
+attributes, and connections only to the Tauri IPC endpoints
+(`ipc:` and `http://ipc.localhost`). Account panels are separate
+child webviews loading their own pages; the shell CSP neither
+restricts nor protects them. A looser `devCsp` exists only for
+the Vite dev server.
+
 ## Dependencies
 
 Dependabot alerts and security updates are enabled. Major-version
