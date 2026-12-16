@@ -95,7 +95,7 @@ jobs:
             schema = "lobby-release-gate-evidence/1"
             scope = "GitHub-hosted windows-latest CI runner only; not Windows 10 IoT Enterprise LTSC Build 19044"
             run_id = "${{ github.run_id }}"
-            commit = "${{ github.sha }}"
+            commit = "${{ github.event.pull_request.head.sha || github.sha }}"
             image_os = $env:ImageOS
             image_version = $env:ImageVersion
           }
@@ -181,7 +181,7 @@ jobs:
               if (-not $byName.Contains($r.name)) { $byName[$r.name] = 0.0 }
               $byName[$r.name] = [Math]::Round($byName[$r.name] + $r.private_mib, 1)
             }
-            $total = [Math]::Round(($rows | Measure-Object -Property private_mib -Sum).Sum, 1)
+            $total = [Math]::Round(($rows | ForEach-Object { $_.private_mib } | Measure-Object -Sum).Sum, 1)
             return [ordered]@{ metric = "PrivateMemorySize64 (private bytes) per process, summed"; total_private_mib = $total; by_name_mib = $byName; processes = $rows }
           }
 
@@ -328,15 +328,45 @@ jobs:
             # NSIS bootstrapper is never invoked, so success here
             # proves only that no download is needed when the
             # runtime exists; it does not prove offline-from-zero.
+            # Resolve first, then block by hosts entry and by
+            # outbound firewall rule on the resolved addresses.
+            # Hosts alone was not sufficient on the first gate
+            # run (49692536470: the bootstrapper URL still
+            # answered 301), so the block is verified by a TCP
+            # probe and the gate fails rather than claim a
+            # blocked install that was not blocked.
+            $blockedIps = @()
+            foreach ($h in $blockedHosts) {
+              try {
+                $blockedIps += @(Resolve-DnsName $h -Type A -ErrorAction Stop | ForEach-Object { $_.IPAddress })
+              } catch { Write-Host "resolve $h failed: $($_.Exception.Message)" }
+            }
+            $blockedIps = @($blockedIps | Where-Object { $_ } | Sort-Object -Unique)
             $blockLines = ($blockedHosts | ForEach-Object { "0.0.0.0 $_" }) -join "`r`n"
             Set-Content $hostsPath ($hostsBackup + "`r`n" + $blockLines + "`r`n") -Encoding ascii
             ipconfig /flushdns | Out-Null
-            $downloadProbe = "not attempted"
+            if ($blockedIps.Count -gt 0) {
+              New-NetFirewallRule -DisplayName "LobbyReleaseGateBlock" -Direction Outbound -Action Block -RemoteAddress $blockedIps | Out-Null
+            }
+            $probeResult = "not attempted"
+            $probeClient = New-Object System.Net.Sockets.TcpClient
             try {
-              Invoke-WebRequest "https://go.microsoft.com/fwlink/p/?LinkId=2124701" -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 15 | Out-Null
-              $downloadProbe = "unexpectedly reachable despite hosts block"
-            } catch { $downloadProbe = "blocked: $($_.Exception.Message)" }
-            $ev.network_block = [ordered]@{ method = "hosts file 0.0.0.0 entries added by the runner account (administrator)"; hosts = $blockedHosts; bootstrapper_url_probe = $downloadProbe }
+              $connect = $probeClient.ConnectAsync("go.microsoft.com", 443)
+              if ($connect.Wait(8000) -and $probeClient.Connected) {
+                $probeResult = "reachable: TCP connect to go.microsoft.com:443 succeeded despite block"
+              } else {
+                $probeResult = "blocked: TCP connect to go.microsoft.com:443 timed out"
+              }
+            } catch {
+              $probeResult = "blocked: $($_.Exception.GetBaseException().Message)"
+            } finally { $probeClient.Close() }
+            $ev.network_block = [ordered]@{
+              method = "hosts file 0.0.0.0 entries plus outbound firewall block on pre-resolved addresses, added by the runner account (administrator), removed after install"
+              hosts = $blockedHosts
+              blocked_addresses = $blockedIps
+              bootstrapper_tcp_probe = $probeResult
+            }
+            if ($probeResult -notlike "blocked:*") { throw "network block verification failed: $probeResult" }
 
             $installProc = Start-Process $installer.FullName -ArgumentList "/S" -Wait -PassThru
             $ev.blocked_install = [ordered]@{
@@ -346,6 +376,7 @@ jobs:
             }
             Set-Content $hostsPath $hostsBackup -Encoding ascii
             ipconfig /flushdns | Out-Null
+            Remove-NetFirewallRule -DisplayName "LobbyReleaseGateBlock" -ErrorAction SilentlyContinue
 
             if ($runtimePreinstalled) {
               $ev.offline_bootstrapper = "NOT PROVEN from zero: WebView2 Runtime was preinstalled on this runner, so the downloadBootstrapper path was never exercised. The blocked-network install succeeding proves only that installation needs no download when the runtime already exists."
@@ -464,6 +495,7 @@ jobs:
             throw
           } finally {
             if ($appProc) { Stop-LobbyTree $appProc }
+            Remove-NetFirewallRule -DisplayName "LobbyReleaseGateBlock" -ErrorAction SilentlyContinue
             Set-Content $hostsPath $hostsBackup -Encoding ascii
             if ($null -eq $origLogPixels) { Remove-ItemProperty $desktopKey -Name LogPixels -ErrorAction SilentlyContinue }
             else { Set-ItemProperty $desktopKey -Name LogPixels -Value $origLogPixels -Type DWord }
