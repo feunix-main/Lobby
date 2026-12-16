@@ -9,7 +9,10 @@ in `docs/pre-release-gates.md`.
 Method: the workflow builds the product NSIS installer
 (WebView2 `downloadBootstrapper`) in one job, then installs
 it silently on a second, clean runner with the Microsoft
-bootstrapper download hosts blocked in the hosts file,
+bootstrapper download hosts blocked by hosts entries
+plus an outbound firewall rule on the pre-resolved
+addresses (verified by a TCP probe; hosts alone did
+not stop the bootstrapper URL on the first gate run),
 seeds one roster entry, launches the installed executable,
 captures the real main HWND with PrintWindow
 (`PW_RENDERFULLCONTENT`, CopyFromScreen fallback recorded
