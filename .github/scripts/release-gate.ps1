@@ -251,12 +251,20 @@ try {
   # blocked install that was not blocked.
   $blockedIps = @()
   foreach ($h in $blockedHosts) {
+    foreach ($type in @("A", "AAAA")) {
+      try {
+        $blockedIps += @(Resolve-DnsName $h -Type $type -ErrorAction Stop | ForEach-Object { $_.IPAddress })
+      } catch { Write-Host "resolve $h $type failed: $($_.Exception.Message)" }
+    }
     try {
-      $blockedIps += @(Resolve-DnsName $h -Type A -ErrorAction Stop | ForEach-Object { $_.IPAddress })
-    } catch { Write-Host "resolve $h failed: $($_.Exception.Message)" }
+      $blockedIps += @([System.Net.Dns]::GetHostAddresses($h) | ForEach-Object { $_.IPAddressToString })
+    } catch { Write-Host "GetHostAddresses $h failed: $($_.Exception.Message)" }
   }
   $blockedIps = @($blockedIps | Where-Object { $_ } | Sort-Object -Unique)
-  $blockLines = ($blockedHosts | ForEach-Object { "0.0.0.0 $_" }) -join "`r`n"
+  # Both families: run 49694445939 still connected with only
+  # IPv4 blocked, consistent with an IPv6 path bypassing the
+  # 0.0.0.0 hosts entry.
+  $blockLines = (($blockedHosts | ForEach-Object { "0.0.0.0 $_" }) + ($blockedHosts | ForEach-Object { "::1 $_" })) -join "`r`n"
   Set-Content $hostsPath ($hostsBackup + "`r`n" + $blockLines + "`r`n") -Encoding ascii
   ipconfig /flushdns | Out-Null
   if ($blockedIps.Count -gt 0) {
@@ -274,11 +282,14 @@ try {
   } catch {
     $probeResult = "blocked: $($_.Exception.GetBaseException().Message)"
   } finally { $probeClient.Close() }
+  $seenAddresses = @()
+  try { $seenAddresses = @([System.Net.Dns]::GetHostAddresses("go.microsoft.com") | ForEach-Object { $_.IPAddressToString }) } catch { $seenAddresses = @("error: $($_.Exception.Message)") }
   $ev.network_block = [ordered]@{
     method = "hosts file 0.0.0.0 entries plus outbound firewall block on pre-resolved addresses, added by the runner account (administrator), removed after install"
     hosts = $blockedHosts
     blocked_addresses = $blockedIps
     bootstrapper_tcp_probe = $probeResult
+    addresses_seen_after_block = $seenAddresses
   }
   if ($probeResult -notlike "blocked:*") { throw "network block verification failed: $probeResult" }
 
