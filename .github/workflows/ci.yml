@@ -96,6 +96,11 @@ jobs:
           grep -q "external-link" src-tauri/src/webview_host.rs
           grep -q "DWMWA_USE_IMMERSIVE_DARK_MODE" src-tauri/src/webview_host.rs
           grep -q "apply_dark_caption" src-tauri/src/main.rs
+          grep -q "ClampTrigger::Startup" src-tauri/src/main.rs
+          grep -q "ClampTrigger::ScaleChanged" src-tauri/src/main.rs
+          grep -q "should_clamp" crates/lobby-core/src/lib.rs
+          grep -q "BoundsGate" src-tauri/src/webview_host.rs
+          ! grep -q "WindowEvent::Moved" src-tauri/src/main.rs
           grep -q "pre-release-gates" docs/edge-states-pr5.md
           # Lux P1/P2: holder != target guard, one Retry label,
           # full English chrome UI (no Indonesian UI strings).
@@ -253,6 +258,72 @@ jobs:
             Get-Content lobby-caption-stderr.log -ErrorAction SilentlyContinue
           }
           if (-not (Select-String -Path lobby-caption-stderr.log -Pattern "dark caption immersive -> Ok")) { throw "dark caption immersive not evidenced" }
+      - name: window geometry stress (real Lobby, no freeze)
+        shell: pwsh
+        run: |
+          # Agy review 2026-12-16: logic tests alone never touch
+          # real Windows. Drive the real window: force it outside
+          # the work area, maximize/minimize/restore, snap to half
+          # the work area, rapid-resize; it must stay responsive
+          # throughout (clamp runs only at startup/scale change,
+          # never fighting interactive geometry). True 125% DPI
+          # cannot be set on a hosted runner without logoff, so
+          # 125% geometry is covered by lobby-core simulation
+          # tests; this step proves the real-window behavior.
+          $exe = Get-ChildItem -Recurse target/release -Filter "lobby.exe" | Select-Object -First 1
+          $p = Start-Process $exe.FullName -PassThru -RedirectStandardError lobby-geometry-stderr.log
+          try {
+            $deadline = (Get-Date).AddSeconds(90)
+            while ((Get-Date) -lt $deadline -and $p.MainWindowHandle -eq 0) {
+              if ($p.HasExited) { throw "lobby.exe exited early (code $($p.ExitCode))" }
+              Start-Sleep -Seconds 2; $p.Refresh()
+            }
+            if ($p.MainWindowHandle -eq 0) { throw "main window handle never appeared" }
+            Start-Sleep -Seconds 5
+            Add-Type @"
+          using System;
+          using System.Runtime.InteropServices;
+          public static class WinGeo {
+            [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
+            [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr h, int x, int y, int w, int ht, bool repaint);
+            [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+            [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+          }
+          "@
+            $h = $p.MainWindowHandle
+            function Assert-Responsive($label) {
+              Start-Sleep -Milliseconds 800
+              $p.Refresh()
+              if ($p.HasExited) { throw "lobby.exe exited during $label" }
+              if (-not $p.Responding) { throw "lobby.exe Not Responding during $label" }
+              $r = New-Object WinGeo+RECT
+              [WinGeo]::GetWindowRect($h, [ref]$r) | Out-Null
+              Write-Host "$label rect $($r.Left),$($r.Top)-$($r.Right),$($r.Bottom) responding=$($p.Responding)"
+            }
+            # Force outside the work area: clamp must NOT fight
+            # interactive geometry, and the app must not hang.
+            [WinGeo]::MoveWindow($h, -400, -300, 1600, 1200, $true) | Out-Null
+            Assert-Responsive "forced-outside-work-area"
+            [WinGeo]::ShowWindow($h, 3) | Out-Null
+            Assert-Responsive "maximize"
+            [WinGeo]::ShowWindow($h, 6) | Out-Null
+            Assert-Responsive "minimize"
+            [WinGeo]::ShowWindow($h, 9) | Out-Null
+            Assert-Responsive "restore"
+            # Snap: left half of a 1920x1040 work area.
+            [WinGeo]::MoveWindow($h, 0, 0, 960, 1040, $true) | Out-Null
+            Assert-Responsive "snap-left-half"
+            # Rapid resize storm: bounds commands are coalesced.
+            foreach ($i in 1..50) {
+              [WinGeo]::MoveWindow($h, 0, 0, (900 + $i * 4), (600 + $i * 2), $true) | Out-Null
+            }
+            Assert-Responsive "rapid-resize-50"
+          } finally {
+            if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force; $p.WaitForExit() }
+            Get-Content lobby-geometry-stderr.log -ErrorAction SilentlyContinue
+          }
+          if (-not (Select-String -Path lobby-geometry-stderr.log -Pattern "lobby: clamp (ok|correct|skip)")) { throw "clamp decision log not evidenced" }
+          if (Select-String -Path lobby-geometry-stderr.log -Pattern "clamp breaker tripped") { throw "clamp breaker tripped during geometry stress" }
       - name: edge-state screenshots 100% and 125% plus state shots (Edge headless, built UI)
         shell: pwsh
         run: |

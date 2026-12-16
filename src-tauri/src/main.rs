@@ -12,7 +12,8 @@ mod netd;
 mod webview_host;
 
 use lobby_core::{
-    airspace_rect, clamp_plan, snap_logical, ClampBreaker, Rect, Roster, Tier, Transition,
+    airspace_rect, clamp_plan, should_clamp, snap_logical, ClampBreaker, ClampTrigger, Rect,
+    Roster, Tier, Transition,
 };
 use std::sync::{Arc, Mutex};
 use tauri::{Emitter, LogicalPosition, LogicalSize, Manager};
@@ -510,21 +511,43 @@ thread_local! {
     /// geometry, never freeze the desktop.
     static CLAMP_BREAKER: std::cell::RefCell<ClampBreaker> =
         const { std::cell::RefCell::new(ClampBreaker::new()) };
+    /// Re-entrancy guard: a correction synchronously raises
+    /// Resized/Moved on Windows; the clamp must never re-enter
+    /// itself, whatever events arrive.
+    static CLAMP_RUNNING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Clamp window size/position to the logical work area, including
-/// after a scaling change (150% acceptance item).
+/// Clamp window size/position to the logical work area.
 ///
-/// The plan compares the OUTER rect but sets the INNER size
-/// (clamped outer minus measured frame delta): feeding the outer
-/// size to `set_size` never converges when the outer window is
-/// taller than the work area at 125% and looped the UI thread
-/// into a Not Responding ghost window (LTSC laptop, 2026-12-16).
-/// Corrections are additionally bounded by a circuit breaker,
-/// re-armed only on a real scale-factor change.
-fn clamp_window(window: &tauri::Window, scale_changed: bool) {
-    if scale_changed {
+/// Policy (Agy review 2026-12-16, Feunix approved): clamp runs
+/// ONLY at startup and on a real scale-factor change
+/// (WM_DPICHANGED via Tauri ScaleFactorChanged), never from
+/// move/resize events, and never while maximized/minimized.
+/// Windows owns interactive geometry; the clamp only repairs
+/// the initial fit and DPI-change fit. The plan compares the
+/// OUTER rect but sets the INNER size (clamped outer minus
+/// measured frame delta); corrections stay bounded by the
+/// circuit breaker as a last-resort seatbelt. Every decision
+/// logs its numbers so a future anomaly is read, not guessed.
+fn clamp_window(window: &tauri::Window, trigger: ClampTrigger) {
+    if CLAMP_RUNNING.with(|r| r.replace(true)) {
+        return;
+    }
+    clamp_window_inner(window, trigger);
+    CLAMP_RUNNING.with(|r| r.set(false));
+}
+
+fn clamp_window_inner(window: &tauri::Window, trigger: ClampTrigger) {
+    if trigger == ClampTrigger::ScaleChanged {
         CLAMP_BREAKER.with(|b| b.borrow_mut().rearm());
+    }
+    let maximized = window.is_maximized().unwrap_or(false);
+    let minimized = window.is_minimized().unwrap_or(false);
+    if !should_clamp(trigger, maximized, minimized) {
+        eprintln!(
+            "lobby: clamp skip trigger={trigger:?} maximized={maximized} minimized={minimized}"
+        );
+        return;
     }
     let (Ok(monitor), Ok(scale)) = (window.current_monitor(), window.scale_factor()) else {
         return;
@@ -550,19 +573,36 @@ fn clamp_window(window: &tauri::Window, scale_changed: bool) {
         width: size.width as f64 / scale,
         height: size.height as f64 / scale,
     };
+    let inner_logical = (inner.width as f64 / scale, inner.height as f64 / scale);
     let Some(plan) = clamp_plan(
         current,
-        inner.width as f64 / scale,
-        inner.height as f64 / scale,
+        inner_logical.0,
+        inner_logical.1,
         work_logical,
         scale,
     ) else {
         CLAMP_BREAKER.with(|b| b.borrow_mut().note_converged());
+        eprintln!(
+            "lobby: clamp ok trigger={trigger:?} scale={scale} outer={}x{}@{:.1},{:.1} inner={:.1}x{:.1} work={:.1}x{:.1}@{:.1},{:.1}",
+            current.width, current.height, current.x, current.y,
+            inner_logical.0, inner_logical.1,
+            work_logical.width, work_logical.height, work_logical.x, work_logical.y
+        );
         return;
     };
     if !CLAMP_BREAKER.with(|b| b.borrow_mut().allow_correction()) {
+        eprintln!(
+            "lobby: clamp breaker tripped trigger={trigger:?} scale={scale} outer={}x{} work={:.1}x{:.1}",
+            current.width, current.height, work_logical.width, work_logical.height
+        );
         return;
     }
+    eprintln!(
+        "lobby: clamp correct trigger={trigger:?} scale={scale} outer={}x{}@{:.1},{:.1} inner={:.1}x{:.1} work={:.1}x{:.1} plan_inner={:?} plan_pos={:?}",
+        current.width, current.height, current.x, current.y,
+        inner_logical.0, inner_logical.1,
+        work_logical.width, work_logical.height, plan.inner_size, plan.position
+    );
     if let Some((width, height)) = plan.inner_size {
         let _ = window.set_size(LogicalSize::new(width, height));
     }
@@ -916,14 +956,15 @@ fn main() {
             app.manage(PendingUpdate(Mutex::new(None)));
             if let Some(window) = app.get_window("main") {
                 webview_host::apply_dark_caption(&window);
-                clamp_window(&window, false);
+                clamp_window(&window, ClampTrigger::Startup);
                 let w = window.clone();
-                window.on_window_event(move |event| match event {
-                    tauri::WindowEvent::ScaleFactorChanged { .. } => clamp_window(&w, true),
-                    tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
-                        clamp_window(&w, false)
+                // Clamp only on a real scale-factor change.
+                // Move/resize never clamp: Windows owns
+                // interactive geometry (Agy review 2026-12-16).
+                window.on_window_event(move |event| {
+                    if let tauri::WindowEvent::ScaleFactorChanged { .. } = event {
+                        clamp_window(&w, ClampTrigger::ScaleChanged);
                     }
-                    _ => {}
                 });
             }
             spawn_telemetry(handle);

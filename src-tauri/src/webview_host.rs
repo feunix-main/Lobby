@@ -9,7 +9,7 @@
 //! - Discarded: controller closed, profile stays on disk under
 //!   `accounts/<id>`, recreated on select.
 
-use lobby_core::{Rect, Tier};
+use lobby_core::{BoundsGate, Rect, Tier};
 #[cfg_attr(not(windows), allow(unused_imports))]
 use tauri::{
     AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, WebviewBuilder, WebviewUrl, Window,
@@ -148,13 +148,56 @@ pub fn close_account_webview(app: &AppHandle, id: &str) -> tauri::Result<()> {
     Ok(())
 }
 
-/// Move/resize the square HWND to the airspace rect (logical px,
-/// edge-snapped by the caller). Bounds never overlap chrome.
-pub fn set_account_bounds(app: &AppHandle, id: &str, rect: Rect) -> tauri::Result<()> {
+fn bounds_gates() -> &'static std::sync::Mutex<std::collections::HashMap<String, BoundsGate>> {
+    static GATES: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, BoundsGate>>,
+    > = std::sync::OnceLock::new();
+    GATES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn apply_bounds(app: &AppHandle, id: &str, rect: Rect) -> tauri::Result<()> {
     if let Some(wv) = app.get_webview(&account_label(id)) {
         wv.set_position(LogicalPosition::new(rect.x, rect.y))?;
         wv.set_size(LogicalSize::new(rect.width, rect.height))?;
     }
+    Ok(())
+}
+
+/// Move/resize the square HWND to the airspace rect (logical px,
+/// edge-snapped by the caller). Bounds never overlap chrome.
+///
+/// Commands are coalesced through lobby_core::BoundsGate: rapid
+/// window resizes must not flood the WebView2 controller/GPU
+/// with a bounds command per event (Agy review 2026-12-16).
+/// Deferred rects apply once on the trailing edge, so the final
+/// geometry is always exact.
+pub fn set_account_bounds(app: &AppHandle, id: &str, rect: Rect) -> tauri::Result<()> {
+    let apply_now = {
+        let mut gates = bounds_gates().lock().unwrap_or_else(|e| e.into_inner());
+        gates.entry(id.to_string()).or_default().offer(rect, now_ms())
+    };
+    if let Some(rect) = apply_now {
+        return apply_bounds(app, id, rect);
+    }
+    let app = app.clone();
+    let id = id.to_string();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(BoundsGate::MIN_INTERVAL_MS));
+        let trailing = {
+            let mut gates = bounds_gates().lock().unwrap_or_else(|e| e.into_inner());
+            gates.get_mut(&id).and_then(|g| g.poll(now_ms()))
+        };
+        if let Some(rect) = trailing {
+            let _ = apply_bounds(&app, &id, rect);
+        }
+    });
     Ok(())
 }
 
