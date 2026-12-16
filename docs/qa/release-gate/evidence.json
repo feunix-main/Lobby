@@ -1,0 +1,520 @@
+{
+  "schema": "lobby-release-gate-evidence/1",
+  "scope": "GitHub-hosted windows-latest CI runner only; not Windows 10 IoT Enterprise LTSC Build 19044",
+  "run_id": "49695457546",
+  "commit": "43c2af6e16090ee729da81a7a34801cd3e5bfd27",
+  "image_os": "win25-vs2026",
+  "image_version": "20261207.335.1",
+  "os": {
+    "caption": "Microsoft Windows Server 2025 Datacenter",
+    "build": "26100",
+    "version": "10.0.26100"
+  },
+  "account": {
+    "user": "runnervm97w80\\runneradmin",
+    "is_administrator": true,
+    "note": "GitHub-hosted Windows runners run as administrator with UAC effectively off, so a silent install here cannot prove the no-admin/no-UAC LTSC gate. Per-user install directory plus HKCU uninstall registration is the evidence recorded for currentUser install mode."
+  },
+  "screen": {
+    "width": 1024,
+    "height": 768
+  },
+  "webview2_before_install": {
+    "present": true,
+    "registry": [
+      {
+        "registry": "HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\EdgeUpdate\\Clients\\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}",
+        "pv": "158.0.4370.61"
+      }
+    ],
+    "evergreen_folders": [
+      {
+        "path": "C:\\Program Files (x86)\\Microsoft\\EdgeWebView\\Application\\158.0.4370.61",
+        "exe_present": true
+      },
+      {
+        "path": "C:\\Program Files (x86)\\Microsoft\\EdgeWebView\\Application\\PlatformExperiencesHelper",
+        "exe_present": false
+      },
+      {
+        "path": "C:\\Program Files (x86)\\Microsoft\\EdgeWebView\\Application\\SetupMetrics",
+        "exe_present": false
+      }
+    ]
+  },
+  "from_zero": {
+    "prior_installed_exe": null,
+    "prior_app_data_present": false
+  },
+  "installer": {
+    "name": "Lobby_0.1.0_x64-setup.exe",
+    "bytes": 8440857
+  },
+  "network_block": {
+    "method": "hosts file 0.0.0.0 entries plus outbound firewall block on pre-resolved addresses, added by the runner account (administrator), removed after install",
+    "hosts": [
+      "go.microsoft.com",
+      "download.microsoft.com",
+      "edge.microsoft.com",
+      "msedge.api.cdp.microsoft.com"
+    ],
+    "blocked_addresses": [
+      "150.171.27.11",
+      "150.171.28.11",
+      "204.79.197.219",
+      "23.194.157.144",
+      "2600:1407:3c00:1a83::2c1a",
+      "2600:1407:3c00:1a88::2c1a",
+      "2600:1407:3c00:1a90::2c1a",
+      "2603:1020:5:25::651",
+      "2620:1ec:33::11",
+      "2620:1ec:33:1::11",
+      "74.144.88.1",
+      "74.146.194.96"
+    ],
+    "bootstrapper_tcp_probe": "blocked: An attempt was made to access a socket in a way forbidden by its access permissions.",
+    "addresses_seen_after_block": [
+      "23.194.157.144"
+    ]
+  },
+  "blocked_install": {
+    "exit_code": 0,
+    "runtime_preinstalled": true,
+    "installed_exe_after": "C:\\Users\\runneradmin\\AppData\\Local\\Lobby\\lobby.exe"
+  },
+  "offline_bootstrapper": "NOT PROVEN from zero: WebView2 Runtime was preinstalled on this runner, so the downloadBootstrapper path was never exercised. The blocked-network install succeeding proves only that installation needs no download when the runtime already exists.",
+  "webview2_after_install": {
+    "present": true,
+    "registry": [
+      {
+        "registry": "HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\EdgeUpdate\\Clients\\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}",
+        "pv": "158.0.4370.61"
+      }
+    ],
+    "evergreen_folders": [
+      {
+        "path": "C:\\Program Files (x86)\\Microsoft\\EdgeWebView\\Application\\158.0.4370.61",
+        "exe_present": true
+      },
+      {
+        "path": "C:\\Program Files (x86)\\Microsoft\\EdgeWebView\\Application\\PlatformExperiencesHelper",
+        "exe_present": false
+      },
+      {
+        "path": "C:\\Program Files (x86)\\Microsoft\\EdgeWebView\\Application\\SetupMetrics",
+        "exe_present": false
+      }
+    ]
+  },
+  "install": {
+    "exe": "C:\\Users\\runneradmin\\AppData\\Local\\Lobby\\lobby.exe",
+    "exe_bytes": 13375488,
+    "netd_sidecar_present": true,
+    "per_user_directory": true,
+    "hkcu_uninstall_registered": true,
+    "uninstall_string": "\"C:\\Users\\runneradmin\\AppData\\Local\\Lobby\\uninstall.exe\""
+  },
+  "seed": "roster.json with one entry (Research, port 23100) written to %APPDATA%\\asia.moderator.lobby before first launch; the app has no smoke CLI or seed env var",
+  "launch_100": {
+    "pid": 6904,
+    "cast_evidence": "cast ICoreWebView2_3 ok + cast ICoreWebView2_19 ok in stderr",
+    "responsive": true
+  },
+  "process_tree": [
+    {
+      "pid": 2340,
+      "parent_pid": 6904,
+      "name": "msedgewebview2.exe"
+    },
+    {
+      "pid": 4420,
+      "parent_pid": 6904,
+      "name": "lobby-netd.exe"
+    },
+    {
+      "pid": 4964,
+      "parent_pid": 6904,
+      "name": "msedgewebview2.exe"
+    },
+    {
+      "pid": 5496,
+      "parent_pid": 2340,
+      "name": "msedgewebview2.exe"
+    },
+    {
+      "pid": 2864,
+      "parent_pid": 2340,
+      "name": "msedgewebview2.exe"
+    },
+    {
+      "pid": 5592,
+      "parent_pid": 2340,
+      "name": "msedgewebview2.exe"
+    },
+    {
+      "pid": 2452,
+      "parent_pid": 2340,
+      "name": "msedgewebview2.exe"
+    },
+    {
+      "pid": 8556,
+      "parent_pid": 2340,
+      "name": "msedgewebview2.exe"
+    },
+    {
+      "pid": 6140,
+      "parent_pid": 4420,
+      "name": "conhost.exe"
+    },
+    {
+      "pid": 8260,
+      "parent_pid": 4964,
+      "name": "msedgewebview2.exe"
+    },
+    {
+      "pid": 5564,
+      "parent_pid": 4964,
+      "name": "msedgewebview2.exe"
+    },
+    {
+      "pid": 7152,
+      "parent_pid": 4964,
+      "name": "msedgewebview2.exe"
+    },
+    {
+      "pid": 3744,
+      "parent_pid": 4964,
+      "name": "msedgewebview2.exe"
+    },
+    {
+      "pid": 4920,
+      "parent_pid": 4964,
+      "name": "msedgewebview2.exe"
+    }
+  ],
+  "tier_switching": {
+    "automated": false,
+    "note": "No smoke/seed CLI or env interface exists for tier actions, so no UI automation is claimed. Smoke evidence is limited to cast evidence, a responsive main window, and the process tree below.",
+    "msedgewebview2_children": 12,
+    "lobby_netd_children": 1
+  },
+  "screenshot_100": {
+    "file": "lobby-hwnd-100.png",
+    "method": "PrintWindow PW_RENDERFULLCONTENT",
+    "dpi": 96,
+    "scale_percent": 100.0,
+    "window_rect": {
+      "left": 0,
+      "top": 0,
+      "width": 1040,
+      "height": 759
+    },
+    "sampled_unique_colours": 53,
+    "bytes": 95967
+  },
+  "netd_fail_closed": {
+    "endpoint": "127.0.0.1:23100 (seeded account port, route closed/standby)",
+    "no_token_response": "HTTP/1.1 407 Proxy Authentication Required",
+    "wrong_token_response": "HTTP/1.1 407 Proxy Authentication Required",
+    "suite": "netd go vet + go test ran in the build-installer job of this workflow run"
+  },
+  "ram": {
+    "samples": [
+      {
+        "metric": "PrivateMemorySize64 (private bytes) per process, summed",
+        "total_private_mib": 207.9,
+        "by_name_mib": {
+          "lobby": 6.4,
+          "msedgewebview2": 186.6,
+          "lobby-netd": 13.3,
+          "conhost": 1.6
+        },
+        "processes": [
+          {
+            "pid": 6904,
+            "name": "lobby",
+            "private_mib": 6.4
+          },
+          {
+            "pid": 2340,
+            "name": "msedgewebview2",
+            "private_mib": 33.9
+          },
+          {
+            "pid": 4420,
+            "name": "lobby-netd",
+            "private_mib": 13.3
+          },
+          {
+            "pid": 4964,
+            "name": "msedgewebview2",
+            "private_mib": 30.8
+          },
+          {
+            "pid": 5496,
+            "name": "msedgewebview2",
+            "private_mib": 2.6
+          },
+          {
+            "pid": 2864,
+            "name": "msedgewebview2",
+            "private_mib": 11.3
+          },
+          {
+            "pid": 5592,
+            "name": "msedgewebview2",
+            "private_mib": 15.0
+          },
+          {
+            "pid": 2452,
+            "name": "msedgewebview2",
+            "private_mib": 7.4
+          },
+          {
+            "pid": 8556,
+            "name": "msedgewebview2",
+            "private_mib": 30.8
+          },
+          {
+            "pid": 6140,
+            "name": "conhost",
+            "private_mib": 1.6
+          },
+          {
+            "pid": 8260,
+            "name": "msedgewebview2",
+            "private_mib": 2.6
+          },
+          {
+            "pid": 5564,
+            "name": "msedgewebview2",
+            "private_mib": 13.6
+          },
+          {
+            "pid": 7152,
+            "name": "msedgewebview2",
+            "private_mib": 10.6
+          },
+          {
+            "pid": 3744,
+            "name": "msedgewebview2",
+            "private_mib": 7.4
+          },
+          {
+            "pid": 4920,
+            "name": "msedgewebview2",
+            "private_mib": 20.6
+          }
+        ]
+      },
+      {
+        "metric": "PrivateMemorySize64 (private bytes) per process, summed",
+        "total_private_mib": 207.4,
+        "by_name_mib": {
+          "lobby": 6.4,
+          "msedgewebview2": 186.1,
+          "lobby-netd": 13.3,
+          "conhost": 1.6
+        },
+        "processes": [
+          {
+            "pid": 6904,
+            "name": "lobby",
+            "private_mib": 6.4
+          },
+          {
+            "pid": 2340,
+            "name": "msedgewebview2",
+            "private_mib": 33.9
+          },
+          {
+            "pid": 4420,
+            "name": "lobby-netd",
+            "private_mib": 13.3
+          },
+          {
+            "pid": 4964,
+            "name": "msedgewebview2",
+            "private_mib": 30.9
+          },
+          {
+            "pid": 5496,
+            "name": "msedgewebview2",
+            "private_mib": 2.6
+          },
+          {
+            "pid": 2864,
+            "name": "msedgewebview2",
+            "private_mib": 11.3
+          },
+          {
+            "pid": 5592,
+            "name": "msedgewebview2",
+            "private_mib": 15.0
+          },
+          {
+            "pid": 2452,
+            "name": "msedgewebview2",
+            "private_mib": 7.4
+          },
+          {
+            "pid": 8556,
+            "name": "msedgewebview2",
+            "private_mib": 30.8
+          },
+          {
+            "pid": 6140,
+            "name": "conhost",
+            "private_mib": 1.6
+          },
+          {
+            "pid": 8260,
+            "name": "msedgewebview2",
+            "private_mib": 2.6
+          },
+          {
+            "pid": 5564,
+            "name": "msedgewebview2",
+            "private_mib": 13.6
+          },
+          {
+            "pid": 7152,
+            "name": "msedgewebview2",
+            "private_mib": 10.6
+          },
+          {
+            "pid": 3744,
+            "name": "msedgewebview2",
+            "private_mib": 7.4
+          },
+          {
+            "pid": 4920,
+            "name": "msedgewebview2",
+            "private_mib": 20.0
+          }
+        ]
+      },
+      {
+        "metric": "PrivateMemorySize64 (private bytes) per process, summed",
+        "total_private_mib": 207.7,
+        "by_name_mib": {
+          "lobby": 6.4,
+          "msedgewebview2": 186.4,
+          "lobby-netd": 13.3,
+          "conhost": 1.6
+        },
+        "processes": [
+          {
+            "pid": 6904,
+            "name": "lobby",
+            "private_mib": 6.4
+          },
+          {
+            "pid": 2340,
+            "name": "msedgewebview2",
+            "private_mib": 33.9
+          },
+          {
+            "pid": 4420,
+            "name": "lobby-netd",
+            "private_mib": 13.3
+          },
+          {
+            "pid": 4964,
+            "name": "msedgewebview2",
+            "private_mib": 30.9
+          },
+          {
+            "pid": 5496,
+            "name": "msedgewebview2",
+            "private_mib": 2.6
+          },
+          {
+            "pid": 2864,
+            "name": "msedgewebview2",
+            "private_mib": 11.3
+          },
+          {
+            "pid": 5592,
+            "name": "msedgewebview2",
+            "private_mib": 15.0
+          },
+          {
+            "pid": 2452,
+            "name": "msedgewebview2",
+            "private_mib": 7.4
+          },
+          {
+            "pid": 8556,
+            "name": "msedgewebview2",
+            "private_mib": 31.1
+          },
+          {
+            "pid": 6140,
+            "name": "conhost",
+            "private_mib": 1.6
+          },
+          {
+            "pid": 8260,
+            "name": "msedgewebview2",
+            "private_mib": 2.6
+          },
+          {
+            "pid": 5564,
+            "name": "msedgewebview2",
+            "private_mib": 13.6
+          },
+          {
+            "pid": 7152,
+            "name": "msedgewebview2",
+            "private_mib": 10.6
+          },
+          {
+            "pid": 3744,
+            "name": "msedgewebview2",
+            "private_mib": 7.4
+          },
+          {
+            "pid": 4920,
+            "name": "msedgewebview2",
+            "private_mib": 20.0
+          }
+        ]
+      }
+    ],
+    "note": "Seeded single account, Active webview cast evidenced, route closed. Not comparable to the LTSC Discarded/Suspended/Normal measurements."
+  },
+  "screenshot_125_attempt": {
+    "file": "lobby-hwnd-125-attempt.png",
+    "method": "PrintWindow PW_RENDERFULLCONTENT",
+    "dpi": 96,
+    "scale_percent": 100.0,
+    "window_rect": {
+      "left": 0,
+      "top": 0,
+      "width": 1040,
+      "height": 759
+    },
+    "sampled_unique_colours": 53,
+    "bytes": 95971
+  },
+  "dpi_125_attempt": {
+    "method": "HKCU Control Panel Desktop LogPixels=120, Win8DpiScaling=1, WM_SETTINGCHANGE broadcast, app relaunch (no explorer restart, no logoff)",
+    "achieved_dpi": 96,
+    "achieved_scale_percent": 100.0,
+    "claim": "125% NOT achieved on this runner; screenshot is at the achieved DPI recorded here"
+  },
+  "uninstall": {
+    "uninstaller": "uninstall.exe",
+    "exit_code": 0,
+    "exe_gone": true
+  },
+  "unproven_on_ltsc": [
+    "LTSC 19044 install from zero with no preinstalled WebView2 Runtime (runner OS and runtime state differ)",
+    "offline / failed-download bootstrapper behaviour from zero when the runtime is preinstalled on the runner",
+    "no-admin / no-UAC install (runner account is administrator)",
+    "live HWND geometry at a true 125% scaling if the runner stayed at 96 DPI",
+    "live tier switching, TrySuspend/Low RAM effect, and LTSC RAM numbers",
+    "signing and updater keys (none created, no release published)"
+  ]
+}
