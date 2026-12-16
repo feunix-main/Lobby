@@ -79,6 +79,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
+      PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
     steps:
       - name: download installer artifact
         shell: pwsh
@@ -95,7 +96,7 @@ jobs:
             schema = "lobby-release-gate-evidence/1"
             scope = "GitHub-hosted windows-latest CI runner only; not Windows 10 IoT Enterprise LTSC Build 19044"
             run_id = "${{ github.run_id }}"
-            commit = "${{ github.event.pull_request.head.sha || github.sha }}"
+            commit = if ($env:PR_HEAD_SHA) { $env:PR_HEAD_SHA } else { "${{ github.sha }}" }
             image_os = $env:ImageOS
             image_version = $env:ImageVersion
           }
