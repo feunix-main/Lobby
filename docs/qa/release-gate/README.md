@@ -52,3 +52,32 @@ bootstrapper behaviour from zero, no-UAC install, true
 125% HWND geometry if the runner stayed at 96 DPI, live
 tier switching and TrySuspend/Low effect, and signing /
 updater keys. No release is published by this workflow.
+
+## Recorded run
+
+Frames and `evidence.json` committed here are from
+release-gate run 49695457546 at commit
+43c2af6e16090ee729da81a7a34801cd3e5bfd27:
+
+- Runner: Windows Server 2025 Datacenter build 26100
+  (image win25-vs2026), screen 1024x768, administrator
+  account. Not LTSC 19044.
+- WebView2 Runtime preinstalled: registry `pv`
+  158.0.4370.61, Evergreen folder present. Offline
+  bootstrapper from zero therefore not proven; the
+  verified-blocked install (hosts plus firewall, TCP
+  probe refused) exited 0 into the per-user directory
+  with HKCU uninstall registration and the netd sidecar
+  beside the exe.
+- `lobby-hwnd-100.png`: real HWND PrintWindow capture,
+  1040x759, GetDpiForWindow 96 (100%).
+- `lobby-hwnd-125-attempt.png`: same capture after the
+  LogPixels=120 attempt; achieved DPI stayed 96, so this
+  frame is also 100%. True 125% HWND geometry is not
+  proven by this run.
+- Fail-closed probe: no-token and wrong-token CONNECT to
+  127.0.0.1:23100 both returned 407.
+- RAM private bytes, 3 samples: 207.9 / 207.4 / 207.7 MiB
+  total (lobby 6.4, msedgewebview2 about 186, lobby-netd
+  13.3, conhost 1.6), one seeded account, route closed.
+- Silent uninstall exited 0 and the exe was gone.
