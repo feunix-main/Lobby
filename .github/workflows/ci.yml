@@ -42,7 +42,7 @@ jobs:
           cache-dependency-path: ui/pnpm-lock.yaml
       - name: design assertions (token hash, moat, no shortcuts)
         run: |
-          expected=ee714375320f62aaa9538e7cc285889b851b0af0358c3d822f2cdd1db045640e
+          expected=bf13f268b3cb7d80a36dc77bfc0643ec7c2d276050e4e6a96af1d8c69d001184
           for f in ui/src/tokens.css docs/design/tokens.css; do
             actual=$(sha256sum "$f" | cut -d' ' -f1)
             echo "$f $actual"
@@ -148,6 +148,16 @@ jobs:
           grep -q "route_kind" ui/src/App.tsx
           grep -q "Proxy Connecting" ui/src/App.tsx
           grep -q "LOBBY_SELFTEST" src-tauri/src/main.rs
+          # Page B geometry (Feunix 2026-12-16): Page B cut 16px
+          # top and bottom, web size unchanged and flush inside
+          # Page B, notifications in the top Page A band, status
+          # in the bottom band, no reserve strip inside Page B.
+          grep -q "PAGE_B_CUT_H" crates/lobby-core/src/lib.rs
+          grep -q "page_b_rect" crates/lobby-core/src/lib.rs
+          grep -q "page_b_cut_equal_top_bottom_web_size_unchanged" crates/lobby-core/src/lib.rs
+          grep -q -- "--pagea-band-h" ui/src/App.tsx
+          grep -q "Bottom Page A band" ui/src/App.tsx
+          ! grep -rn "infobar-h" ui/src crates src-tauri/src
           grep -q "panel loaded" src-tauri/src/webview_host.rs
           ! grep -q "POOL_SEED" ui/src/chrome.tsx
           ! grep -rnE "Batal|Pembaruan|Ekspor|Mengunduh|Coba lagi|Pindah slot" ui/src
@@ -497,7 +507,7 @@ jobs:
           Add-Type -AssemblyName System.Drawing
           $img = [System.Drawing.Bitmap]::FromFile((Join-Path $PWD "edge-100.png"))
           try {
-            foreach ($pt in @(@(800,12), @(800,787), @(274,400), @(1267,400))) {
+            foreach ($pt in @(@(800,28), @(800,771), @(274,400), @(1267,400))) {
               $c = $img.GetPixel($pt[0], $pt[1])
               Write-Host "moat sample ($($pt[0]),$($pt[1])) = #$($c.R.ToString('X2'))$($c.G.ToString('X2'))$($c.B.ToString('X2'))"
               if ([Math]::Abs($c.R - 9) -gt 4 -or [Math]::Abs($c.G - 8) -gt 4 -or [Math]::Abs($c.B - 6) -gt 4) {

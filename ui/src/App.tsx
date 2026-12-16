@@ -27,15 +27,17 @@ import {
 
 /**
  * PR3 chrome views on the PR2 roster and PR1 shell: fixed 272px
- * sidebar, v31 concentric cutout/moat, Paper B frame, permanent
- * 32px info-bar reserve strip, square HWND airspace inset.
+ * sidebar, v31 concentric cutout/moat, Page B frame cut equally
+ * at top and bottom so the web sits flush inside it, Page A
+ * bands above (notifications) and below (status) Page B, square
+ * HWND airspace inset.
  * Rows mount once and update in place (memoized, stable keys,
  * unchanged row objects keep identity on telemetry/switch).
  * Tier is always a text label, never color only. Routing is a
  * second axis (Standby / Active Tunnel / Direct / Fail-Closed);
  * latency is null unless the tunnel is active, no fake numbers.
- * A fail-closed character raises the locked info-bar alert with
- * one visible Retry action; demotion notices use the same strip:
+ * A fail-closed character raises the locked alert in the top Page A band with
+ * one visible Retry action; demotion notices use the same band:
  * DESIGN.md section 4 forbids notifications in the sidebar.
  * No keyboard shortcuts; native Tab/Enter/Escape only.
  */
@@ -234,6 +236,37 @@ interface RowProps {
   onAction: (action: TierAction, id: string) => void;
 }
 
+/** Two-axis routing label, shared by roster rows and the bottom
+ * Page A status band. Tier says how alive the session is, the
+ * route axis says what traffic may do: Suspended reads "Route
+ * paused" and Discarded "Route off" instead of "Proton Standby",
+ * because neither holds the Proton slot nor sends packets;
+ * Standby is reserved for Active/Warm Characters whose assigned
+ * config is waiting with zero traffic. Fail-Closed overrides
+ * every tier. A proven HTTP/SOCKS5 upstream is a proxy, never a
+ * Proton tunnel; only WireGuard reads Proton. */
+function routingLabel(character: Character): string {
+  const { tier, latency_ms, routing, route_kind } = character;
+  const isProxy = route_kind === "http" || route_kind === "socks5";
+  return routing === "fail_closed"
+    ? "Fail-Closed"
+    : tier === "Suspended"
+      ? "Route paused"
+      : tier === "Discarded"
+        ? "Route off"
+        : routing === "active"
+          ? isProxy
+            ? `Proxy ${latency_ms === null ? "Active" : `${latency_ms} ms`}`
+            : `Proton ${latency_ms === null ? "Active Tunnel" : `${latency_ms} ms`}`
+          : routing === "direct"
+            ? "Direct"
+            : routing === "connecting"
+              ? isProxy
+                ? "Proxy Connecting"
+                : "Proton Connecting"
+              : "Proton Standby";
+}
+
 const CharacterRow = memo(function CharacterRow({
   character,
   waking,
@@ -243,43 +276,8 @@ const CharacterRow = memo(function CharacterRow({
   onMenu,
   onAction,
 }: RowProps) {
-  const { id, name, tier, ram_bytes, latency_ms, routing, route_kind } =
-    character;
-  // A proven HTTP/SOCKS5 upstream is a proxy, never a Proton
-  // tunnel (Gate C item 10); only WireGuard reads Proton.
-  const isProxy = route_kind === "http" || route_kind === "socks5";
-  // Two axes, never conflated (PR2 P2 note): memory tier first,
-  // routing status second. The row label stays short enough to
-  // read in full ("Active · Proton Standby"); the center keeps
-  // the full copy. Standby means zero traffic and latency null;
-  // Fail-Closed is a text label, never color only.
-  // Proposed two-axis semantics (Lux QA, PR5): the tier axis
-  // says how alive the session is, the route axis says what
-  // traffic may do. Suspended reads "Route paused" and
-  // Discarded "Route off" instead of "Proton Standby", because
-  // neither holds the Proton slot nor sends packets; Standby
-  // is reserved for Active/Warm Characters whose assigned
-  // config is waiting with zero traffic. Fail-Closed overrides
-  // every tier.
-  const routingLabel =
-    routing === "fail_closed"
-      ? "Fail-Closed"
-      : tier === "Suspended"
-        ? "Route paused"
-        : tier === "Discarded"
-          ? "Route off"
-          : routing === "active"
-            ? isProxy
-              ? `Proxy ${latency_ms === null ? "Active" : `${latency_ms} ms`}`
-              : `Proton ${latency_ms === null ? "Active Tunnel" : `${latency_ms} ms`}`
-            : routing === "direct"
-              ? "Direct"
-              : routing === "connecting"
-                ? isProxy
-                  ? "Proxy Connecting"
-                  : "Proton Connecting"
-                : "Proton Standby";
-  const meta = waking ? "Opening…" : `${tier} · ${routingLabel}`;
+  const { id, name, tier, ram_bytes } = character;
+  const meta = waking ? "Opening…" : `${tier} · ${routingLabel(character)}`;
   const diamond =
     tier === "Active"
       ? "bg-emerald border-emerald"
@@ -923,7 +921,7 @@ export function App() {
   const active = activeIndex >= 0 ? characters[activeIndex] : undefined;
   const warmCount = characters.filter((c) => c.tier === "Warm").length;
   // Fail-closed alert (EDGE-STATES section 4): locked copy, one
-  // visible action. The alert takes the info-bar strip over routine
+  // visible action. The alert takes the top Page A band over routine
   // notices; retry is the only trigger of new traffic, there is no
   // silent auto-reconnect and no fall back to Direct.
   const failClosed = characters.find((c) => c.routing === "fail_closed");
@@ -1165,12 +1163,177 @@ export function App() {
         </div>
       </aside>
 
-      {/* v31 outer breathing: 10px top/right/bottom, 0 left. */}
-      <main className="min-w-0 flex-1" style={{ padding: "10px 10px 10px 0" }}>
-        {/* Concentric cutout: radius 11px, moat Layer 0, 5px all
-            sides; Paper B radius 6px inside (11 = 6 + 5). */}
+      {/* Page A bands: Page B is cut 16px at the top and 16px
+          at the bottom (the former 32px strip inside Page B,
+          split equally), so the celah above and below Page B
+          widens equally and Page A's top and bottom edges
+          thicken into a 26px band each (10px breathing + 16px
+          cut). The web keeps its exact size, flush inside
+          Page B. Left/right celah unchanged. */}
+      <main
+        className="flex min-w-0 flex-1 flex-col"
+        style={{ padding: "0 10px 0 0" }}
+      >
+        {/* Top Page A band: notifications and warnings live
+              above Page B, outside it, so the web stays flush
+              inside Page B and never shifts when a notice
+              appears or disappears. One line, one action.
+              Priority: fail-closed alert, network offline,
+              updater (only while its Settings surface is
+              closed, so one surface at a time), then routine
+              demotion notices. */}
         <div
-          className="h-full"
+          className={`flex shrink-0 items-center gap-3 px-4 ${
+            failClosed ||
+            offline ||
+            notice ||
+            (view === null && update.kind !== "idle")
+              ? "info-bar-notice"
+              : ""
+          }`}
+          style={{ height: "var(--pagea-band-h)" }}
+          aria-live="polite"
+        >
+          {failClosed ? (
+            <>
+              <span
+                className="inline-block h-[5px] w-[5px] shrink-0 rotate-45"
+                style={{ background: "var(--plum-diamond)" }}
+                aria-hidden="true"
+              />
+              <span
+                className="min-w-0 flex-1 truncate"
+                style={{ color: "var(--plum-ink)" }}
+                role="alert"
+              >
+                Tunnel dropped · Session paused — direct traffic blocked
+              </span>
+              <button
+                type="button"
+                className="info-bar-action pressable shrink-0 border border-transparent px-2 py-0.5"
+                style={{
+                  borderRadius: "var(--r-sm)",
+                  color: "var(--plum-dim)",
+                }}
+                onClick={retryFailClosed}
+              >
+                Retry connection
+              </button>
+            </>
+          ) : offline ? (
+            <>
+              <span
+                className="inline-block h-[5px] w-[5px] shrink-0 rotate-45"
+                style={{ background: "var(--plum-diamond)" }}
+                aria-hidden="true"
+              />
+              <span
+                className="min-w-0 flex-1 truncate"
+                style={{ color: "var(--plum-ink)" }}
+                role="alert"
+              >
+                Network offline · Sessions paused — direct traffic blocked
+              </span>
+              <button
+                type="button"
+                className="info-bar-action pressable shrink-0 border border-transparent px-2 py-0.5"
+                style={{
+                  borderRadius: "var(--r-sm)",
+                  color: "var(--plum-dim)",
+                }}
+                onClick={() => setOffline(!navigator.onLine)}
+              >
+                Retry connection
+              </button>
+            </>
+          ) : view === null && update.kind !== "idle" ? (
+            <>
+              <span
+                className="inline-block h-[5px] w-[5px] shrink-0 rotate-45"
+                style={{ background: "var(--plum-diamond)" }}
+                aria-hidden="true"
+              />
+              <span
+                className="min-w-0 flex-1 truncate"
+                style={{ color: "var(--plum-ink)" }}
+              >
+                {update.kind === "available"
+                  ? `Lobby ${update.version} is available.`
+                  : update.kind === "downloading"
+                    ? `Downloading Lobby ${update.version}${update.percent === null ? "…" : ` · ${update.percent}%`}`
+                    : update.kind === "ready"
+                      ? "Update ready. Restart Lobby to install it."
+                      : "Update not verified — not installed."}
+              </span>
+              {update.kind === "available" ? (
+                <button
+                  type="button"
+                  className="info-bar-action pressable shrink-0 border border-transparent px-2 py-0.5"
+                  style={{
+                    borderRadius: "var(--r-sm)",
+                    color: "var(--plum-dim)",
+                  }}
+                  onClick={updateDownload}
+                >
+                  Download
+                </button>
+              ) : update.kind === "ready" ? (
+                <button
+                  type="button"
+                  className="info-bar-action pressable shrink-0 border border-transparent px-2 py-0.5"
+                  style={{
+                    borderRadius: "var(--r-sm)",
+                    color: "var(--plum-dim)",
+                  }}
+                  onClick={updateRestart}
+                >
+                  Restart now
+                </button>
+              ) : update.kind === "failed" ? (
+                <button
+                  type="button"
+                  className="info-bar-action pressable shrink-0 border border-transparent px-2 py-0.5"
+                  style={{
+                    borderRadius: "var(--r-sm)",
+                    color: "var(--plum-dim)",
+                  }}
+                  onClick={updateCheck}
+                >
+                  Try again
+                </button>
+              ) : null}
+            </>
+          ) : notice ? (
+            <>
+              <span
+                className="inline-block h-[5px] w-[5px] shrink-0 rotate-45"
+                style={{ background: "var(--plum-diamond)" }}
+                aria-hidden="true"
+              />
+              <span
+                className="min-w-0 flex-1 truncate"
+                style={{ color: "var(--plum-ink)" }}
+              >
+                {notice}
+              </span>
+              <button
+                type="button"
+                className="info-bar-action pressable shrink-0 border border-transparent px-2 py-0.5"
+                style={{
+                  borderRadius: "var(--r-sm)",
+                  color: "var(--plum-dim)",
+                }}
+                onClick={() => setNotice(null)}
+              >
+                Dismiss
+              </button>
+            </>
+          ) : null}
+        </div>
+        {/* Concentric cutout: radius 11px, moat Layer 0, 5px all
+            sides; Page B radius 6px inside (11 = 6 + 5). */}
+        <div
+          className="min-h-0 flex-1"
           style={{
             background: "var(--moat)",
             borderRadius: "var(--paperb-cutout-r)",
@@ -1185,163 +1348,8 @@ export function App() {
               boxShadow: "var(--shadow-frame)",
             }}
           >
-            {/* Permanent info-bar reserve strip: always 32px, empty
-                state blends into the Paper B frame. WebView2 bounds
-                never change when a notice appears. One line, one
-                action. Priority: fail-closed alert, network
-                offline, updater (only while its Settings surface
-                is closed, so one surface at a time), then routine
-                demotion notices. */}
-            <div
-              className={`flex items-center gap-3 px-4 ${
-                failClosed ||
-                offline ||
-                notice ||
-                (view === null && update.kind !== "idle")
-                  ? "info-bar-notice"
-                  : ""
-              }`}
-              style={{ height: "var(--infobar-h)" }}
-              aria-live="polite"
-            >
-              {failClosed ? (
-                <>
-                  <span
-                    className="inline-block h-[5px] w-[5px] shrink-0 rotate-45"
-                    style={{ background: "var(--plum-diamond)" }}
-                    aria-hidden="true"
-                  />
-                  <span
-                    className="min-w-0 flex-1 truncate"
-                    style={{ color: "var(--plum-ink)" }}
-                    role="alert"
-                  >
-                    Tunnel dropped · Session paused — direct traffic blocked
-                  </span>
-                  <button
-                    type="button"
-                    className="info-bar-action pressable shrink-0 border border-transparent px-2 py-0.5"
-                    style={{
-                      borderRadius: "var(--r-sm)",
-                      color: "var(--plum-dim)",
-                    }}
-                    onClick={retryFailClosed}
-                  >
-                    Retry connection
-                  </button>
-                </>
-              ) : offline ? (
-                <>
-                  <span
-                    className="inline-block h-[5px] w-[5px] shrink-0 rotate-45"
-                    style={{ background: "var(--plum-diamond)" }}
-                    aria-hidden="true"
-                  />
-                  <span
-                    className="min-w-0 flex-1 truncate"
-                    style={{ color: "var(--plum-ink)" }}
-                    role="alert"
-                  >
-                    Network offline · Sessions paused — direct traffic blocked
-                  </span>
-                  <button
-                    type="button"
-                    className="info-bar-action pressable shrink-0 border border-transparent px-2 py-0.5"
-                    style={{
-                      borderRadius: "var(--r-sm)",
-                      color: "var(--plum-dim)",
-                    }}
-                    onClick={() => setOffline(!navigator.onLine)}
-                  >
-                    Retry connection
-                  </button>
-                </>
-              ) : view === null && update.kind !== "idle" ? (
-                <>
-                  <span
-                    className="inline-block h-[5px] w-[5px] shrink-0 rotate-45"
-                    style={{ background: "var(--plum-diamond)" }}
-                    aria-hidden="true"
-                  />
-                  <span
-                    className="min-w-0 flex-1 truncate"
-                    style={{ color: "var(--plum-ink)" }}
-                  >
-                    {update.kind === "available"
-                      ? `Lobby ${update.version} is available.`
-                      : update.kind === "downloading"
-                        ? `Downloading Lobby ${update.version}${update.percent === null ? "…" : ` · ${update.percent}%`}`
-                        : update.kind === "ready"
-                          ? "Update ready. Restart Lobby to install it."
-                          : "Update not verified — not installed."}
-                  </span>
-                  {update.kind === "available" ? (
-                    <button
-                      type="button"
-                      className="info-bar-action pressable shrink-0 border border-transparent px-2 py-0.5"
-                      style={{
-                        borderRadius: "var(--r-sm)",
-                        color: "var(--plum-dim)",
-                      }}
-                      onClick={updateDownload}
-                    >
-                      Download
-                    </button>
-                  ) : update.kind === "ready" ? (
-                    <button
-                      type="button"
-                      className="info-bar-action pressable shrink-0 border border-transparent px-2 py-0.5"
-                      style={{
-                        borderRadius: "var(--r-sm)",
-                        color: "var(--plum-dim)",
-                      }}
-                      onClick={updateRestart}
-                    >
-                      Restart now
-                    </button>
-                  ) : update.kind === "failed" ? (
-                    <button
-                      type="button"
-                      className="info-bar-action pressable shrink-0 border border-transparent px-2 py-0.5"
-                      style={{
-                        borderRadius: "var(--r-sm)",
-                        color: "var(--plum-dim)",
-                      }}
-                      onClick={updateCheck}
-                    >
-                      Try again
-                    </button>
-                  ) : null}
-                </>
-              ) : notice ? (
-                <>
-                  <span
-                    className="inline-block h-[5px] w-[5px] shrink-0 rotate-45"
-                    style={{ background: "var(--plum-diamond)" }}
-                    aria-hidden="true"
-                  />
-                  <span
-                    className="min-w-0 flex-1 truncate"
-                    style={{ color: "var(--plum-ink)" }}
-                  >
-                    {notice}
-                  </span>
-                  <button
-                    type="button"
-                    className="info-bar-action pressable shrink-0 border border-transparent px-2 py-0.5"
-                    style={{
-                      borderRadius: "var(--r-sm)",
-                      color: "var(--plum-dim)",
-                    }}
-                    onClick={() => setNotice(null)}
-                  >
-                    Dismiss
-                  </button>
-                </>
-              ) : null}
-            </div>
             {chromeView ? (
-              <section className="scroll-paper mx-auto h-[calc(100%-var(--infobar-h))] max-w-[var(--content-max-w)] overflow-y-auto px-6 py-4">
+              <section className="scroll-paper mx-auto h-full max-w-[var(--content-max-w)] overflow-y-auto px-6 py-4">
                 {nameForm ? (
                   <section
                     aria-label={
@@ -1617,7 +1625,7 @@ export function App() {
             ) : (
               /* Behind the account HWND in the host; visible only in
                  browser preview or before the webview is created. */
-              <section className="flex h-[calc(100%-var(--infobar-h))] flex-col items-center justify-center gap-1 px-6 text-center">
+              <section className="flex h-full flex-col items-center justify-center gap-1 px-6 text-center">
                 <p className="heading-shadow text-[15px] font-semibold tracking-[-0.014em] text-ink1">
                   {active ? active.name : "No character selected"}
                 </p>
@@ -1646,6 +1654,28 @@ export function App() {
             )}
           </div>
         </div>
+        {/* Bottom Page A band: calm permanent status, below
+            Page B. Active Character, its two-axis tier/routing
+            label, and its RAM; never a notification surface. */}
+        <footer
+          className="flex shrink-0 items-center gap-3 px-4 text-[11px] text-ink3"
+          style={{ height: "var(--pagea-band-h)" }}
+        >
+          {active ? (
+            <>
+              <span className="min-w-0 flex-1 truncate">
+                {active.name} · {active.tier} · {routingLabel(active)}
+              </span>
+              <span className="shrink-0 font-mono text-ink4">
+                {formatRam(active.ram_bytes)}
+              </span>
+            </>
+          ) : (
+            <span className="min-w-0 flex-1 truncate">
+              No Character selected
+            </span>
+          )}
+        </footer>
       </main>
     </div>
   );

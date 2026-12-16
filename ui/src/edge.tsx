@@ -135,7 +135,7 @@ export function RuntimeMissingView({
 }
 
 /** Section 4: tunnel dropped mid-session, fail-closed. The
- * info-bar keeps the locked alert copy; this full-area view
+ * top Page A band keeps the locked alert copy; this full-area view
  * replaces the hidden webview. Retry is the only trigger of new
  * traffic; there is no silent auto-reconnect. */
 export function TunnelDroppedView({

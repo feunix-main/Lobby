@@ -37,7 +37,7 @@
     
     /* ---- production geometry (logical px; Zen QA 100%/125%) ---- */
     --sidebar-w:272px;            /* fixed rail, no collapse */
-    --infobar-h:32px;             /* always reserved; WebView2 bounds never change */
+    --pagea-band-h:26px;          /* Page A band above/below Page B: 10px breathing + 16px Page B cut; web size unchanged, flush in Page B */
     --paperb-cutout-r:11px;       /* concentric cutout radius */
     --moat-w:5px;                 /* Layer 0 moat, all sides */
     --paperb-r:6px;               /* Paper B radius; exactly one interior layer */
