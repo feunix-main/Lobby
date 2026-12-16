@@ -1,5 +1,6 @@
 //! Pure Lobby geometry and lifecycle rules. No Tauri types (ADR-0001).
 
+pub mod conf;
 pub mod tier;
 
 pub use tier::{Roster, Tier, Transition};
