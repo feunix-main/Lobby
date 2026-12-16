@@ -1,0 +1,116 @@
+name: release
+# Signed release on a version tag: builds the NSIS installer on
+# windows-latest, signs the updater artifact with the minisign
+# key from Actions secrets, and publishes a GitHub Release with
+# the installer, its .sig, and latest.json for the updater
+# endpoint. The tag must match the version in tauri.conf.json.
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.25"
+          cache: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 11.29.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: ui/pnpm-lock.yaml
+      - name: tag matches app version
+        shell: pwsh
+        run: |
+          $conf = Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json
+          $tag = "${{ github.ref_name }}"
+          if ($tag -ne "v$($conf.version)") {
+            throw "tag $tag does not match tauri.conf.json version $($conf.version)"
+          }
+          if (-not $conf.plugins.updater.pubkey) {
+            throw "updater pubkey is empty; refusing to publish an unverifiable release"
+          }
+          Write-Host "release $tag, updater pubkey present"
+      - name: build netd sidecar (externalBin)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force src-tauri/binaries | Out-Null
+          Push-Location netd
+          go build -o ../src-tauri/binaries/lobby-netd-x86_64-pc-windows-msvc.exe .
+          Pop-Location
+          Get-Item src-tauri/binaries/lobby-netd-x86_64-pc-windows-msvc.exe | Format-Table Name, Length
+      - name: ui frozen install + build
+        working-directory: ui
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run build
+      - name: build signed NSIS + updater artifacts
+        shell: pwsh
+        working-directory: src-tauri
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          if (-not $env:TAURI_SIGNING_PRIVATE_KEY) {
+            throw "TAURI_SIGNING_PRIVATE_KEY secret is not set"
+          }
+          pnpm dlx @tauri-apps/cli@2 build --bundles nsis
+      - name: verify artifacts and write latest.json
+        shell: pwsh
+        run: |
+          $conf = Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json
+          $version = $conf.version
+          $exe = "target/release/bundle/nsis/Lobby_${version}_x64-setup.exe"
+          $sig = "$exe.sig"
+          foreach ($f in @($exe, $sig)) {
+            if (-not (Test-Path $f)) { throw "missing release artifact $f" }
+          }
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+          $size = (Get-Item $exe).Length
+          Write-Host "installer $exe size=$size sha256=$hash"
+          $signature = (Get-Content $sig -Raw).Trim()
+          if (-not $signature) { throw "updater signature file is empty" }
+          $latest = [ordered]@{
+            version = $version
+            notes = "Lobby $version"
+            pub_date = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            platforms = [ordered]@{
+              "windows-x86_64" = [ordered]@{
+                signature = $signature
+                url = "https://github.com/feunix-main/Lobby/releases/download/v$version/Lobby_${version}_x64-setup.exe"
+              }
+            }
+          }
+          $latest | ConvertTo-Json -Depth 5 | Set-Content latest.json -Encoding utf8
+          Get-Content latest.json
+      - name: publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $conf = Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json
+          $version = $conf.version
+          $tag = "v$version"
+          $exe = "target/release/bundle/nsis/Lobby_${version}_x64-setup.exe"
+          $notes = "Lobby $version. Page B geometry with Page A notification/status bands, honest Settings/Vault/Logs surfaces, strict CSP, and signed auto update. Install this build once manually; later updates arrive inside Lobby."
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $exe "$exe.sig" latest.json --clobber
+            gh release edit $tag --draft=false --latest
+          } else {
+            gh release create $tag $exe "$exe.sig" latest.json --title "Lobby $tag" --notes $notes --latest
+          }
+          if ($LASTEXITCODE -ne 0) { throw "gh release publish failed" }
+          gh release view $tag --json url,tagName,isDraft,assets
