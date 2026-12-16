@@ -97,6 +97,10 @@ struct CharacterDto {
     /// zero traffic), connecting, active (tunnel handshaked),
     /// direct (explicit user choice), fail_closed (blocked).
     routing: String,
+    /// Stored route kind (closed/direct/http/socks5/wireguard) so
+    /// the UI labels a proven HTTP/SOCKS5 proxy as a proxy, never
+    /// as a Proton tunnel (Gate C item 10).
+    route_kind: String,
     pool_id: Option<String>,
     pool_name: Option<String>,
     url: String,
@@ -128,6 +132,13 @@ struct HostState {
     /// restart and on explicit user retry. Memory only: route
     /// credentials are never persisted outside the vault (later PR).
     routes: std::collections::HashMap<String, netd::RouteConfig>,
+    /// Newest route-intent sequence per account (Gate C item 10).
+    /// Every intent change allocates the next sequence under this
+    /// lock together with the route snapshot, the RPC carries it,
+    /// netd drops stale sequences, and a late RPC completion only
+    /// updates `routing` while its sequence is still the newest.
+    route_seqs: std::collections::HashMap<String, u64>,
+    next_route_seq: u64,
     /// Last known routing state per account from netd status.
     routing: std::collections::HashMap<String, (String, Option<u32>)>,
     netd: Option<Arc<netd::NetdClient>>,
@@ -139,6 +150,16 @@ struct HostState {
 }
 
 impl HostState {
+    /// Allocate the next route-intent sequence for `id`. Callers
+    /// snapshot the route in the same lock hold, so sequence order
+    /// always matches intent order.
+    fn alloc_route_seq(&mut self, id: &str) -> u64 {
+        self.next_route_seq += 1;
+        let seq = self.next_route_seq;
+        self.route_seqs.insert(id.to_string(), seq);
+        seq
+    }
+
     fn proxy_endpoint(&self, id: &str) -> webview_host::ProxyEndpoint {
         let port = self
             .characters
@@ -172,6 +193,11 @@ impl HostState {
                         .get(&c.id)
                         .map(|(state, _)| state.clone())
                         .unwrap_or_else(|| "standby".to_string()),
+                    route_kind: self
+                        .routes
+                        .get(&c.id)
+                        .map(|r| r.kind.clone())
+                        .unwrap_or_else(|| "closed".to_string()),
                     pool_id: c.pool_id.clone(),
                     pool_name: c.pool_id.as_ref().and_then(|pid| {
                         self.pools
@@ -567,7 +593,7 @@ fn sync_netd(
     client: &netd::NetdClient,
     characters: &[Character],
     tokens: &std::collections::HashMap<String, String>,
-    routes: &std::collections::HashMap<String, netd::RouteConfig>,
+    routes: &std::collections::HashMap<String, (netd::RouteConfig, u64)>,
     retry_ms: u32,
 ) -> std::collections::HashMap<String, (String, Option<u32>)> {
     let mut routing = std::collections::HashMap::new();
@@ -576,11 +602,15 @@ fn sync_netd(
         let opened = client.open_account(&c.id, c.port, &token, retry_ms);
         match opened {
             Ok(()) => {
-                let route = routes
+                // Route + sequence were snapshotted together under
+                // the Host lock; a user change after the snapshot
+                // carries a newer sequence and wins in netd even
+                // if this re-apply lands after it.
+                let (route, seq) = routes
                     .get(&c.id)
                     .cloned()
-                    .unwrap_or_else(netd::RouteConfig::closed);
-                match client.set_route(&c.id, &route) {
+                    .unwrap_or_else(|| (netd::RouteConfig::closed(), 0));
+                match client.set_route(&c.id, &route, seq) {
                     Ok(state) => {
                         routing.insert(c.id.clone(), (state, None));
                     }
@@ -725,6 +755,7 @@ async fn remove_character(
         state.ram.remove(&id);
         state.tokens.remove(&id);
         state.routes.remove(&id);
+        state.route_seqs.remove(&id);
         state.routing.remove(&id);
         (state.netd.clone(), plan_transitions(&state, &transitions))
     };
@@ -889,14 +920,19 @@ async fn remove_pool(
         }
         // Close every route using this pool first (item 4): traffic
         // stops and the Proton slot frees before the pool vanishes.
-        let affected: Vec<String> = state
+        // Each close is a sequenced intent (item 10), so an older
+        // in-flight assign of this pool cannot reopen it after.
+        let affected_ids: Vec<String> = state
             .characters
             .iter()
             .filter(|c| c.pool_id.as_deref() == Some(pool_id.as_str()))
             .map(|c| c.id.clone())
             .collect();
-        for id in &affected {
+        let mut affected: Vec<(String, u64)> = Vec::new();
+        for id in &affected_ids {
             state.routes.insert(id.clone(), netd::RouteConfig::closed());
+            let seq = state.alloc_route_seq(id);
+            affected.push((id.clone(), seq));
             state
                 .routing
                 .insert(id.clone(), ("standby".to_string(), None));
@@ -917,9 +953,9 @@ async fn remove_pool(
     persist_pools_snapshot(&app, &pools)?;
     persist_file(&app, &snapshot)?;
     if let Some(client) = client {
-        for id in &affected {
+        for (id, seq) in &affected {
             client
-                .set_route(id, &netd::RouteConfig::closed())
+                .set_route(id, &netd::RouteConfig::closed(), *seq)
                 .map_err(|e| format!("closing route for {id} failed: {e}"))?;
             eprintln!("lobby: route closed {id} (pool removed)");
         }
@@ -938,7 +974,7 @@ async fn assign_pool(
     id: String,
     pool_id: Option<String>,
 ) -> Result<RosterDto, String> {
-    let (route, snapshot) = {
+    let (route, seq, snapshot) = {
         let mut state = lock(&host)?;
         let route = match pool_id.as_deref() {
             None => netd::RouteConfig::closed(),
@@ -962,14 +998,61 @@ async fn assign_pool(
         };
         c.pool_id = pool_id.clone();
         state.routes.insert(id.clone(), route.clone());
-        (route, roster_file_snapshot(&state))
+        let seq = state.alloc_route_seq(&id);
+        (route, seq, roster_file_snapshot(&state))
     };
     persist_file(&app, &snapshot)?;
     eprintln!(
         "lobby: route assigned {id} kind={} pool={:?}",
         route.kind, pool_id
     );
-    set_route(host, id, route).await
+    apply_route(&host, &id, &route, seq)
+}
+
+/// Apply one sequenced route intent to netd (Gate C item 10).
+/// The RPC runs with no Host lock held (Gate B item 6); netd drops
+/// the intent if a newer sequence already landed, and the routing
+/// readout only moves while this sequence is still the newest, so
+/// a late completion can never overwrite a newer route's state.
+fn apply_route(
+    host: &tauri::State<'_, Host>,
+    id: &str,
+    route: &netd::RouteConfig,
+    seq: u64,
+) -> Result<RosterDto, String> {
+    let client = {
+        let state = lock(host)?;
+        state.netd.clone()
+    };
+    let is_latest = |state: &HostState| state.route_seqs.get(id) == Some(&seq);
+    let Some(client) = client else {
+        let mut state = lock(host)?;
+        if is_latest(&state) {
+            state
+                .routing
+                .insert(id.to_string(), ("fail_closed".to_string(), None));
+        }
+        return Ok(state.dto(Vec::new()));
+    };
+    match client.set_route(id, route, seq) {
+        Ok(route_state) => {
+            let mut state = lock(host)?;
+            if is_latest(&state) {
+                state.routing.insert(id.to_string(), (route_state, None));
+            }
+            Ok(state.dto(Vec::new()))
+        }
+        Err(e) => {
+            // A stale intent failing is not the user's current
+            // route failing; only surface the newest one's error.
+            let state = lock(host)?;
+            if is_latest(&state) {
+                Err(e)
+            } else {
+                Ok(state.dto(Vec::new()))
+            }
+        }
+    }
 }
 
 /// Assign an upstream route to a character (hot-swap behind the
@@ -982,45 +1065,34 @@ async fn set_route(
     id: String,
     route: netd::RouteConfig,
 ) -> Result<RosterDto, String> {
-    let (client, notices) = {
+    let seq = {
         let mut state = lock(&host)?;
         if !state.characters.iter().any(|c| c.id == id) {
             return Err(format!("unknown character {id}"));
         }
         state.routes.insert(id.clone(), route.clone());
-        (state.netd.clone(), Vec::new())
+        state.alloc_route_seq(&id)
     };
-    let Some(client) = client else {
-        let mut state = lock(&host)?;
-        state
-            .routing
-            .insert(id.clone(), ("fail_closed".to_string(), None));
-        return Ok(state.dto(notices));
-    };
-    match client.set_route(&id, &route) {
-        Ok(route_state) => {
-            let mut state = lock(&host)?;
-            state.routing.insert(id, (route_state, None));
-            Ok(state.dto(notices))
-        }
-        Err(e) => Err(e),
-    }
+    apply_route(&host, &id, &route, seq)
 }
 
 /// Explicit user retry from the fail-closed info-bar alert: the
 /// only path that re-installs a route after a drop. There is no
-/// silent auto-reconnect.
+/// silent auto-reconnect. A retry is a fresh intent, so it takes
+/// a new sequence.
 #[tauri::command]
 async fn retry_route(host: tauri::State<'_, Host>, id: String) -> Result<RosterDto, String> {
-    let route = {
-        let state = lock(&host)?;
-        state
+    let (route, seq) = {
+        let mut state = lock(&host)?;
+        let route = state
             .routes
             .get(&id)
             .cloned()
-            .unwrap_or_else(netd::RouteConfig::closed)
+            .unwrap_or_else(netd::RouteConfig::closed);
+        let seq = state.alloc_route_seq(&id);
+        (route, seq)
     };
-    set_route(host, id, route).await
+    apply_route(&host, &id, &route, seq)
 }
 
 #[derive(serde::Deserialize)]
@@ -1291,7 +1363,12 @@ fn poll_netd(app: &tauri::AppHandle) {
             Ok(accounts) => {
                 if let Ok(mut state) = host.0.lock() {
                     for a in accounts {
-                        state.routing.insert(a.id, (a.state, a.latency_ms));
+                        // A status row for a Character removed
+                        // since the poll started must not resurrect
+                        // its routing entry.
+                        if state.characters.iter().any(|c| c.id == a.id) {
+                            state.routing.insert(a.id, (a.state, a.latency_ms));
+                        }
                     }
                 }
                 return;
@@ -1300,24 +1377,41 @@ fn poll_netd(app: &tauri::AppHandle) {
         }
     }
     // Mark fail-closed first, then attempt one respawn per poll.
+    // Routes snapshot with fresh sequences in the same lock hold
+    // (item 10): intent recorded before the snapshot is included,
+    // intent after it carries a newer sequence and wins in netd.
     let (characters, tokens, routes) = {
         let Ok(mut state) = host.0.lock() else { return };
         let ids: Vec<String> = state.characters.iter().map(|c| c.id.clone()).collect();
-        for id in ids {
-            state.routing.insert(id, ("fail_closed".to_string(), None));
+        for id in &ids {
+            state
+                .routing
+                .insert(id.clone(), ("fail_closed".to_string(), None));
         }
-        (
-            state.characters.clone(),
-            state.tokens.clone(),
-            state.routes.clone(),
-        )
+        let mut routes = std::collections::HashMap::new();
+        for id in &ids {
+            let route = state
+                .routes
+                .get(id)
+                .cloned()
+                .unwrap_or_else(netd::RouteConfig::closed);
+            let seq = state.alloc_route_seq(id);
+            routes.insert(id.clone(), (route, seq));
+        }
+        (state.characters.clone(), state.tokens.clone(), routes)
     };
     match netd::NetdClient::spawn() {
         Ok(client) => {
             let routing = sync_netd(&client, &characters, &tokens, &routes, 30_000);
             if let Ok(mut state) = host.0.lock() {
                 state.netd = Some(client);
-                state.routing = routing;
+                // Merge, never replace: a Character added during
+                // the respawn keeps its own routing entry.
+                for (id, entry) in routing {
+                    if state.characters.iter().any(|c| c.id == id) {
+                        state.routing.insert(id, entry);
+                    }
+                }
                 let _ = app.emit("roster", state.dto(Vec::new()));
             }
         }
@@ -1329,6 +1423,262 @@ fn poll_netd(app: &tauri::AppHandle) {
             }
         }
     }
+}
+
+/// CI self-test (Gate C): with LOBBY_SELFTEST=1 the app runs the
+/// full user flow through the same command functions the UI
+/// invokes — create Character, assign Direct, panel navigate,
+/// endpoint probes (public allowed, loopback/LAN blocked),
+/// rename, import a test .conf, assign it, remove the pool while
+/// assigned (route closes first), remove the Character — then
+/// exits 0. Any failed step exits 1 naming the step. This is how
+/// CI proves the flow before Feunix is asked to trial a build;
+/// the variable is never set in normal use and there is no UI
+/// surface for it. The test .conf keys are all-zero/all-one bytes
+/// and its endpoint is TEST-NET: import/assign are proven, a real
+/// Proton handshake still needs Feunix's own config.
+fn spawn_selftest(app: tauri::AppHandle) {
+    if std::env::var("LOBBY_SELFTEST").as_deref() != Ok("1") {
+        return;
+    }
+    std::thread::spawn(move || {
+        // Wait for the main window so account webview creation in
+        // add_character has somewhere to attach.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while app.get_window("main").is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        match tauri::async_runtime::block_on(run_selftest(&app)) {
+            Ok(()) => {
+                eprintln!("lobby: selftest ok");
+                app.exit(0);
+            }
+            Err(e) => {
+                eprintln!("lobby: selftest FAILED: {e}");
+                app.exit(1);
+            }
+        }
+    });
+}
+
+fn selftest_check(cond: bool, step: &str) -> Result<(), String> {
+    if cond {
+        eprintln!("lobby: selftest step ok: {step}");
+        Ok(())
+    } else {
+        Err(step.to_string())
+    }
+}
+
+/// One authenticated CONNECT through the account endpoint,
+/// returning the proxy status code.
+fn selftest_probe(port: u16, token: &str, target: &str) -> Result<u16, String> {
+    use std::io::{BufRead, Write};
+    fn base64(data: &[u8]) -> String {
+        const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in data.chunks(3) {
+            let b = [
+                chunk[0],
+                *chunk.get(1).unwrap_or(&0),
+                *chunk.get(2).unwrap_or(&0),
+            ];
+            let n = u32::from_be_bytes([0, b[0], b[1], b[2]]);
+            for i in 0..4 {
+                if i <= chunk.len() {
+                    out.push(ALPHABET[(n >> (18 - 6 * i)) as usize & 63] as char);
+                } else {
+                    out.push('=');
+                }
+            }
+        }
+        out
+    }
+    let mut stream = std::net::TcpStream::connect_timeout(
+        &format!("127.0.0.1:{port}")
+            .parse()
+            .map_err(|e| format!("{e}"))?,
+        std::time::Duration::from_secs(10),
+    )
+    .map_err(|e| format!("probe connect: {e}"))?;
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(20)))
+        .map_err(|e| e.to_string())?;
+    let auth = base64(format!("lobby:{token}").as_bytes());
+    write!(
+        stream,
+        "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\nProxy-Authorization: Basic {auth}\r\n\r\n"
+    )
+    .map_err(|e| format!("probe write: {e}"))?;
+    let mut line = String::new();
+    std::io::BufReader::new(stream.try_clone().map_err(|e| e.to_string())?)
+        .read_line(&mut line)
+        .map_err(|e| format!("probe read: {e}"))?;
+    line.split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| format!("probe bad status line {line:?}"))
+}
+
+async fn run_selftest(app: &tauri::AppHandle) -> Result<(), String> {
+    // Create: starts closed/standby, panel created at its URL.
+    let dto = add_character(
+        app.clone(),
+        app.state(),
+        "Selftest".to_string(),
+        Some("https://example.com/".to_string()),
+    )
+    .await?;
+    let character = dto
+        .characters
+        .iter()
+        .find(|c| c.name == "Selftest")
+        .ok_or("create character")?;
+    let id = character.id.clone();
+    selftest_check(
+        character.routing == "standby" && character.route_kind == "closed",
+        "create character standby/closed",
+    )?;
+
+    // Assign Direct and load the panel through it.
+    let dto = assign_pool(
+        app.clone(),
+        app.state(),
+        id.clone(),
+        Some("direct".to_string()),
+    )
+    .await?;
+    let character = dto
+        .characters
+        .iter()
+        .find(|c| c.id == id)
+        .ok_or("assign direct")?;
+    selftest_check(
+        character.routing == "direct" && character.route_kind == "direct",
+        "assign direct",
+    )?;
+    navigate_character(
+        app.clone(),
+        app.state(),
+        id.clone(),
+        "https://example.com/".to_string(),
+    )
+    .await?;
+    eprintln!("lobby: selftest step ok: panel navigate example.com");
+
+    // Endpoint probes: public target connects, loopback and LAN
+    // are SSRF-blocked on the Direct route (item 14).
+    let (port, token) = {
+        let state = app.state::<Host>();
+        let state = lock(&state)?;
+        let port = state
+            .characters
+            .iter()
+            .find(|c| c.id == id)
+            .map(|c| c.port)
+            .ok_or("probe port")?;
+        let token = state.tokens.get(&id).cloned().ok_or("probe token")?;
+        (port, token)
+    };
+    selftest_check(
+        selftest_probe(port, &token, "example.com:443")? == 200,
+        "direct probe public example.com:443 = 200",
+    )?;
+    selftest_check(
+        selftest_probe(port, &token, "127.0.0.1:9")? == 502,
+        "direct probe loopback blocked = 502",
+    )?;
+    selftest_check(
+        selftest_probe(port, &token, "192.168.1.1:80")? == 502,
+        "direct probe LAN blocked = 502",
+    )?;
+    // Give the panel time to finish loading; CI asserts the
+    // "panel loaded" log line this produces.
+    std::thread::sleep(std::time::Duration::from_secs(5));
+
+    // Rename (CRUD update) while still on Direct.
+    let dto = rename_character(
+        app.clone(),
+        app.state(),
+        id.clone(),
+        "Selftest Renamed".to_string(),
+        None,
+    )
+    .await?;
+    selftest_check(
+        dto.characters
+            .iter()
+            .any(|c| c.id == id && c.name == "Selftest Renamed"),
+        "rename character",
+    )?;
+
+    // Import a test .conf and assign it: lazy WireGuard route
+    // reads connecting with zero traffic until a dial.
+    let conf = "[Interface]\n\
+        PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n\
+        Address = 10.2.0.2/32\n\
+        DNS = 10.2.0.1\n\n\
+        [Peer]\n\
+        PublicKey = AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=\n\
+        AllowedIPs = 0.0.0.0/0, ::/0\n\
+        Endpoint = 203.0.113.10:51820\n\
+        PersistentKeepalive = 25\n";
+    let pools = import_pool(
+        app.clone(),
+        app.state(),
+        "Selftest Conf".to_string(),
+        conf.to_string(),
+    )
+    .await?;
+    let pool = pools
+        .iter()
+        .find(|p| p.name == "Selftest Conf")
+        .ok_or("import conf")?;
+    selftest_check(pool.kind == "wireguard", "import test conf")?;
+    let pool_id = pool.id.clone();
+    let dto = assign_pool(app.clone(), app.state(), id.clone(), Some(pool_id.clone())).await?;
+    let character = dto
+        .characters
+        .iter()
+        .find(|c| c.id == id)
+        .ok_or("assign pool")?;
+    selftest_check(
+        character.routing == "connecting" && character.route_kind == "wireguard",
+        "assign imported pool connecting/wireguard",
+    )?;
+
+    // Remove the pool while assigned: route closes first.
+    let pools = remove_pool(app.clone(), app.state(), pool_id).await?;
+    selftest_check(pools.is_empty(), "remove pool")?;
+    let dto = roster_snapshot(app.state()).await?;
+    let character = dto
+        .characters
+        .iter()
+        .find(|c| c.id == id)
+        .ok_or("pool removed roster")?;
+    selftest_check(
+        character.routing == "standby" && character.pool_id.is_none(),
+        "route closed after pool remove",
+    )?;
+
+    // Remove the Character: roster empty, profile deleted or
+    // honestly recorded as a pending delete for startup retry.
+    let profile = data_directory(app, &id)?;
+    let dto = remove_character(app.clone(), app.state(), id.clone()).await?;
+    selftest_check(dto.characters.is_empty(), "remove character")?;
+    let pending = {
+        let state = app.state::<Host>();
+        let state = lock(&state)?;
+        state.pending_deletes.contains(&id)
+    };
+    selftest_check(
+        !profile.exists() || pending,
+        "profile deleted or pending-delete recorded",
+    )?;
+    let pools = pools_snapshot(app.state()).await?;
+    selftest_check(pools.is_empty(), "pools empty at end")?;
+    Ok(())
 }
 
 /// Pending verified update between check and download/install.
@@ -1525,7 +1875,7 @@ fn main() {
                 .map(|c| (c.id.clone(), netd::generate_token()))
                 .collect();
             let pools = load_pools(&handle);
-            let routes: std::collections::HashMap<String, netd::RouteConfig> = characters
+            let restored: Vec<(String, netd::RouteConfig)> = characters
                 .iter()
                 .map(|c| {
                     let route = match c.pool_id.as_deref() {
@@ -1551,13 +1901,25 @@ fn main() {
                     (c.id.clone(), route)
                 })
                 .collect();
+            // Startup intents take the first sequences (item 10);
+            // every later change allocates above them.
+            let mut routes = std::collections::HashMap::new();
+            let mut route_seqs = std::collections::HashMap::new();
+            let mut sync_routes = std::collections::HashMap::new();
+            let mut next_route_seq = 0u64;
+            for (id, route) in restored {
+                next_route_seq += 1;
+                route_seqs.insert(id.clone(), next_route_seq);
+                sync_routes.insert(id.clone(), (route.clone(), next_route_seq));
+                routes.insert(id, route);
+            }
             // Spawn netd and open accounts closed (standby). If the
             // sidecar is missing or an open fails, accounts read
             // fail_closed: webviews still point at the pinned port,
             // so traffic is blocked rather than direct.
             let (netd_client, routing) = match netd::NetdClient::spawn() {
                 Ok(client) => {
-                    let routing = sync_netd(&client, &characters, &tokens, &routes, 0);
+                    let routing = sync_netd(&client, &characters, &tokens, &sync_routes, 0);
                     (Some(client), routing)
                 }
                 Err(e) => {
@@ -1578,6 +1940,8 @@ fn main() {
                 ram: std::collections::HashMap::new(),
                 tokens,
                 routes,
+                route_seqs,
+                next_route_seq,
                 routing,
                 netd: netd_client,
                 pools,
@@ -1601,7 +1965,8 @@ fn main() {
                     }
                 });
             }
-            spawn_telemetry(handle);
+            spawn_telemetry(handle.clone());
+            spawn_selftest(handle);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

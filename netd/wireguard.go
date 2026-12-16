@@ -133,7 +133,6 @@ type wgDialer struct {
 	started     bool
 	closed      bool
 	handshaked  bool
-	lastDialMs  int64
 	monitorStop chan struct{}
 	monitorDone chan struct{}
 }
@@ -147,12 +146,6 @@ func (d *wgDialer) connected() bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.started && d.handshaked && !d.closed
-}
-
-func (d *wgDialer) lastDialMillis() int64 {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.lastDialMs
 }
 
 // ensureStarted builds the netstack + device on first use. This is
@@ -251,6 +244,55 @@ func (d *wgDialer) handshakeAge() (time.Duration, bool) {
 	return time.Since(time.Unix(sec, 0)), true
 }
 
+// noteHandshake records a proven handshake (device state, not a
+// guess) and fires onHandshake once. A DNS answer that came back
+// through the tunnel proves the handshake just as a TCP connect
+// does, so an NXDOMAIN first request still moves the route to
+// active instead of leaving it "connecting".
+func (d *wgDialer) noteHandshake() bool {
+	if _, ok := d.handshakeAge(); !ok {
+		return false
+	}
+	d.mu.Lock()
+	was := d.handshaked
+	d.handshaked = true
+	d.mu.Unlock()
+	if !was && d.onHandshake != nil {
+		d.onHandshake()
+	}
+	return true
+}
+
+// orderTunnelAddrs prefers the address family the tunnel itself
+// has: a Proton config with only an IPv4 tunnel address can never
+// dial an AAAA answer, so IPv4 answers go first and IPv6 stays as
+// fallback instead of failing the whole dial (item 2).
+func orderTunnelAddrs(addrs []netip.Addr, tunnel []string) []netip.Addr {
+	var has4, has6 bool
+	for _, a := range tunnel {
+		if ip, err := parseAddrOrPrefix(a); err == nil {
+			if ip.Unmap().Is4() {
+				has4 = true
+			} else {
+				has6 = true
+			}
+		}
+	}
+	if has4 == has6 {
+		return addrs
+	}
+	preferred := make([]netip.Addr, 0, len(addrs))
+	rest := make([]netip.Addr, 0, len(addrs))
+	for _, ip := range addrs {
+		if ip.Unmap().Is4() == has4 {
+			preferred = append(preferred, ip)
+		} else {
+			rest = append(rest, ip)
+		}
+	}
+	return append(preferred, rest...)
+}
+
 func (d *wgDialer) DialContext(ctx context.Context, addr string) (net.Conn, error) {
 	if err := d.ensureStarted(); err != nil {
 		return nil, err
@@ -269,12 +311,13 @@ func (d *wgDialer) DialContext(ctx context.Context, addr string) (net.Conn, erro
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	start := time.Now()
 
-	ip, err := netip.ParseAddr(host)
-	if err != nil {
-		// Remote DNS through the tunnel. A lookup failure is a dial
-		// failure; there is no local-resolver fallback.
+	var addrs []netip.Addr
+	if ip, err := netip.ParseAddr(host); err == nil {
+		addrs = []netip.Addr{ip.Unmap()}
+	} else {
+		// Remote DNS through the tunnel; no local-resolver
+		// fallback, ever.
 		type lookupResult struct {
 			addrs []string
 			err   error
@@ -284,41 +327,80 @@ func (d *wgDialer) DialContext(ctx context.Context, addr string) (net.Conn, erro
 			addrs, err := d.netw.LookupHost(host)
 			ch <- lookupResult{addrs, err}
 		}()
-		var addrs []string
+		var raw []string
 		var lerr error
 		select {
 		case r := <-ch:
-			addrs, lerr = r.addrs, r.err
+			raw, lerr = r.addrs, r.err
 		case <-ctx.Done():
 			lerr = ctx.Err()
 		}
 		if lerr != nil {
+			// One DNS error must not kill the tunnel (item 2).
+			// NXDOMAIN proves the tunnel carried the answer, and
+			// after a proven handshake any DNS failure is the
+			// target's, not the tunnel's; the stale-handshake
+			// monitor remains the drop detector. Only a lookup
+			// that fails before any handshake is tunnel failure
+			// and latches fail-closed.
+			handshaked := d.noteHandshake()
+			var dnsErr *net.DNSError
+			notFound := errors.As(lerr, &dnsErr) && dnsErr.IsNotFound
+			if handshaked || notFound {
+				return nil, fmt.Errorf("%w: wireguard remote DNS for %s: %v", errTarget, host, lerr)
+			}
 			return nil, fmt.Errorf("wireguard remote DNS for %s: %w", host, lerr)
 		}
+		seen := map[netip.Addr]bool{}
+		for _, s := range raw {
+			if ip, err := netip.ParseAddr(s); err == nil {
+				ip = ip.Unmap()
+				if !seen[ip] {
+					seen[ip] = true
+					addrs = append(addrs, ip)
+				}
+			}
+		}
 		if len(addrs) == 0 {
-			return nil, fmt.Errorf("wireguard remote DNS for %s: no addresses", host)
+			// The resolver answered with nothing usable (NODATA):
+			// target failure, tunnel untouched.
+			d.noteHandshake()
+			return nil, fmt.Errorf("%w: wireguard remote DNS for %s: no addresses", errTarget, host)
 		}
-		ip, err = netip.ParseAddr(addrs[0])
-		if err != nil {
-			return nil, fmt.Errorf("wireguard remote DNS for %s: bad address %q", host, addrs[0])
+		addrs = orderTunnelAddrs(addrs, d.cfg.Addresses)
+	}
+	if len(addrs) > maxDialAttempts {
+		addrs = addrs[:maxDialAttempts]
+	}
+	// Try every answer until one connects: a dead first address
+	// (stale A record, unreachable family) falls back to the next
+	// instead of failing the request (item 2).
+	var lastErr error
+	for i, ip := range addrs {
+		attemptCtx, attemptCancel := attemptContext(ctx, len(addrs)-i)
+		c, err := d.netw.DialContextTCPAddrPort(attemptCtx, netip.AddrPortFrom(ip, uint16(port)))
+		attemptCancel()
+		if err == nil {
+			// A completed TCP connect through the netstack is
+			// itself handshake proof.
+			d.mu.Lock()
+			was := d.handshaked
+			d.handshaked = true
+			d.mu.Unlock()
+			if !was && d.onHandshake != nil {
+				d.onHandshake()
+			}
+			return c, nil
+		}
+		lastErr = err
+		if ctx.Err() != nil {
+			break
 		}
 	}
-	c, err := d.netw.DialContextTCPAddrPort(ctx, netip.AddrPortFrom(ip, uint16(port)))
-	if err != nil {
-		if _, ok := d.handshakeAge(); !ok {
-			return nil, fmt.Errorf("wireguard handshake failed (fail-closed): %w", err)
-		}
-		return nil, fmt.Errorf("%w: wireguard dial: %v", errTarget, err)
+	if !d.noteHandshake() {
+		return nil, fmt.Errorf("wireguard handshake failed (fail-closed): %w", lastErr)
 	}
-	d.mu.Lock()
-	wasHandshaked := d.handshaked
-	d.handshaked = true
-	d.lastDialMs = time.Since(start).Milliseconds()
-	d.mu.Unlock()
-	if !wasHandshaked && d.onHandshake != nil {
-		d.onHandshake()
-	}
-	return c, nil
+	return nil, fmt.Errorf("%w: wireguard dial %s: %v", errTarget, host, lastErr)
 }
 
 // monitor watches handshake freshness after the first handshake. A

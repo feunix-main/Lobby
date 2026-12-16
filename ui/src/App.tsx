@@ -52,6 +52,7 @@ interface Character {
   ram_bytes: number | null;
   latency_ms: number | null;
   routing: Routing;
+  route_kind?: string;
   pool_id?: string | null;
   pool_name?: string | null;
   url?: string;
@@ -149,6 +150,7 @@ function mergeRows(
       existing.ram_bytes === incoming.ram_bytes &&
       existing.latency_ms === incoming.latency_ms &&
       existing.routing === incoming.routing &&
+      existing.route_kind === incoming.route_kind &&
       existing.pool_id === incoming.pool_id &&
       existing.pool_name === incoming.pool_name &&
       existing.url === incoming.url
@@ -241,7 +243,11 @@ const CharacterRow = memo(function CharacterRow({
   onMenu,
   onAction,
 }: RowProps) {
-  const { id, name, tier, ram_bytes, latency_ms, routing } = character;
+  const { id, name, tier, ram_bytes, latency_ms, routing, route_kind } =
+    character;
+  // A proven HTTP/SOCKS5 upstream is a proxy, never a Proton
+  // tunnel (Gate C item 10); only WireGuard reads Proton.
+  const isProxy = route_kind === "http" || route_kind === "socks5";
   // Two axes, never conflated (PR2 P2 note): memory tier first,
   // routing status second. The row label stays short enough to
   // read in full ("Active · Proton Standby"); the center keeps
@@ -263,11 +269,15 @@ const CharacterRow = memo(function CharacterRow({
         : tier === "Discarded"
           ? "Route off"
           : routing === "active"
-            ? `Proton ${latency_ms === null ? "Active Tunnel" : `${latency_ms} ms`}`
+            ? isProxy
+              ? `Proxy ${latency_ms === null ? "Active" : `${latency_ms} ms`}`
+              : `Proton ${latency_ms === null ? "Active Tunnel" : `${latency_ms} ms`}`
             : routing === "direct"
               ? "Direct"
               : routing === "connecting"
-                ? "Proton Connecting"
+                ? isProxy
+                  ? "Proxy Connecting"
+                  : "Proton Connecting"
                 : "Proton Standby";
   const meta = waking ? "Opening…" : `${tier} · ${routingLabel}`;
   const diamond =
@@ -1615,13 +1625,19 @@ export function App() {
                   {active
                     ? `Tier ${active.tier} · ${
                         active.routing === "active"
-                          ? `Proton Active Tunnel${active.latency_ms === null ? "" : ` · ${active.latency_ms} ms`}`
+                          ? active.route_kind === "http" ||
+                            active.route_kind === "socks5"
+                            ? `Proxy Active${active.latency_ms === null ? "" : ` · ${active.latency_ms} ms`}`
+                            : `Proton Active Tunnel${active.latency_ms === null ? "" : ` · ${active.latency_ms} ms`}`
                           : active.routing === "direct"
                             ? "Direct"
                             : active.routing === "fail_closed"
                               ? "Fail-Closed"
                               : active.routing === "connecting"
-                                ? "Proton Connecting"
+                                ? active.route_kind === "http" ||
+                                  active.route_kind === "socks5"
+                                  ? "Proxy Connecting"
+                                  : "Proton Connecting"
                                 : "Proton Standby"
                       }`
                     : "Add a character to begin"}

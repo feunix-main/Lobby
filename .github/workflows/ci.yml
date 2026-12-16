@@ -132,6 +132,23 @@ jobs:
           grep -q "descendant_pids" src-tauri/src/webview_host.rs
           grep -q "telemetry opened" src-tauri/src/webview_host.rs
           grep -q "CREATE_NO_WINDOW" src-tauri/src/netd.rs
+          # Gate C (correct routing): DNS/target errors never latch
+          # a healthy tunnel and addresses fall back, setRoute is
+          # sequenced + identity-checked with honest HTTP/SOCKS5
+          # active state, Direct blocks non-public targets, and
+          # the full-flow self-test harness exists for Windows CI.
+          grep -q "isPublicAddr" netd/upstream.go
+          grep -q "non-public target" netd/upstream.go
+          grep -q "orderTunnelAddrs" netd/wireguard.go
+          grep -q "IsNotFound" netd/wireguard.go
+          grep -q "setRouteSeq" netd/main.go
+          grep -q "failClosedFrom" netd/endpoint.go
+          grep -q "markActive" netd/endpoint.go
+          grep -q "alloc_route_seq" src-tauri/src/main.rs
+          grep -q "route_kind" ui/src/App.tsx
+          grep -q "Proxy Connecting" ui/src/App.tsx
+          grep -q "LOBBY_SELFTEST" src-tauri/src/main.rs
+          grep -q "panel loaded" src-tauri/src/webview_host.rs
           ! grep -q "POOL_SEED" ui/src/chrome.tsx
           ! grep -rnE "Batal|Pembaruan|Ekspor|Mengunduh|Coba lagi|Pindah slot" ui/src
           grep -q "Enter and repeat the passphrase" ui/src/edge.tsx
@@ -229,7 +246,7 @@ jobs:
           while ((Get-Date) -lt $deadline) {
             if ($p.HasExited) { break }
             $log = Read-SharedLog "lobby-stderr.log"
-            if ($log -match "cast ICoreWebView2_3 ok" -and $log -match "cast ICoreWebView2_19 ok" -and $log -match "route restored c-1 kind=direct" -and $log -match "panel load c-1 url=https://example.com/" -and $log -match "telemetry opened \d+ of \d+ processes") { $evidenced = $true; break }
+            if ($log -match "cast ICoreWebView2_3 ok" -and $log -match "cast ICoreWebView2_19 ok" -and $log -match "route restored c-1 kind=direct" -and $log -match "panel load c-1 url=https://example.com/" -and $log -match "panel loaded c-1 url=https://example.com/" -and $log -match "telemetry opened \d+ of \d+ processes") { $evidenced = $true; break }
             Start-Sleep -Seconds 2
           }
           $netd = Get-Process -Name "lobby-netd" -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -243,6 +260,7 @@ jobs:
           if (-not (Select-String -Path lobby-stderr.log -Pattern "cast ICoreWebView2_19 ok")) { throw "ICoreWebView2_19 cast not evidenced within 90s" }
           if (-not (Select-String -Path lobby-stderr.log -Pattern "route restored c-1 kind=direct")) { throw "assigned Direct route not restored at startup" }
           if (-not (Select-String -Path lobby-stderr.log -Pattern "panel load c-1 url=https://example.com/")) { throw "Character panel did not load its URL (Gate A item 1)" }
+          if (-not (Select-String -Path lobby-stderr.log -Pattern "panel loaded c-1 url=https://example.com/")) { throw "Character panel load never finished (Gate C panel evidence)" }
           if (Test-Path (Join-Path $dataDir "accounts\c-99")) { throw "pending profile delete not completed at startup (Gate A item 3)" }
           $roster = Get-Content (Join-Path $dataDir "roster.json") -Raw | ConvertFrom-Json
           if ($roster.next_id -lt 1) { throw "next_id not persisted monotonic (Gate A item 3)" }
@@ -367,6 +385,78 @@ jobs:
           }
           if (-not (Select-String -Path lobby-geometry-stderr.log -Pattern "lobby: clamp (ok|correct|skip)")) { throw "clamp decision log not evidenced" }
           if (Select-String -Path lobby-geometry-stderr.log -Pattern "clamp breaker tripped") { throw "clamp breaker tripped during geometry stress" }
+      - name: full-flow self-test (create, import conf, assign, panel load, CRUD, no netd window)
+        shell: pwsh
+        run: |
+          # Gate C: real Lobby on a clean data dir. LOBBY_SELFTEST=1
+          # drives the same command functions the UI invokes:
+          # create Character, assign Direct, panel navigate + load,
+          # endpoint probes (public 200, loopback/LAN 502 blocked),
+          # rename, import a test .conf, assign it (connecting),
+          # remove pool while assigned (route closes), remove
+          # Character. The app exits 0 only if every step passes.
+          # A real Proton handshake is not proven here: the test
+          # conf endpoint is TEST-NET with throwaway keys.
+          $dataDir = Join-Path $env:APPDATA "asia.moderator.lobby"
+          # Earlier steps force-kill the host; its WebView2 children
+          # can outlive it briefly and lock the profile. Kill any
+          # leftovers and retry the clean until it sticks.
+          Get-Process lobby, lobby-netd, msedgewebview2 -ErrorAction SilentlyContinue |
+            Stop-Process -Force -ErrorAction SilentlyContinue
+          $cleanDeadline = (Get-Date).AddSeconds(60)
+          while ((Test-Path $dataDir) -and (Get-Date) -lt $cleanDeadline) {
+            Remove-Item $dataDir -Recurse -Force -ErrorAction SilentlyContinue
+            if (Test-Path $dataDir) { Start-Sleep -Seconds 2 }
+          }
+          if (Test-Path $dataDir) { throw "could not clean data dir for self-test" }
+          $exe = Get-ChildItem -Recurse target/release -Filter "lobby.exe" | Select-Object -First 1
+          $env:LOBBY_SELFTEST = "1"
+          $p = Start-Process $exe.FullName -PassThru -RedirectStandardError lobby-selftest-stderr.log
+          $env:LOBBY_SELFTEST = $null
+          $deadline = (Get-Date).AddSeconds(180)
+          $netdWindowSeen = $false
+          while (-not $p.HasExited -and (Get-Date) -lt $deadline) {
+            $netd = Get-Process -Name "lobby-netd" -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($netd -and $netd.MainWindowHandle -ne 0) { $netdWindowSeen = $true }
+            Start-Sleep -Seconds 2
+            $p.Refresh()
+          }
+          if (-not $p.HasExited) {
+            Stop-Process -Id $p.Id -Force
+            Get-Content lobby-selftest-stderr.log -ErrorAction SilentlyContinue
+            throw "self-test did not exit within 180s"
+          }
+          $p.WaitForExit()
+          Get-Content lobby-selftest-stderr.log
+          if ($netdWindowSeen) { throw "lobby-netd showed a console window during self-test" }
+          if ($p.ExitCode -ne 0) { throw "self-test exited $($p.ExitCode)" }
+          foreach ($pattern in @(
+            "selftest ok",
+            "create character standby/closed",
+            "assign direct",
+            "panel loaded .*url=https://example.com/",
+            "direct probe public example.com:443 = 200",
+            "direct probe loopback blocked = 502",
+            "direct probe LAN blocked = 502",
+            "rename character",
+            "import test conf",
+            "assign imported pool connecting/wireguard",
+            "route closed after pool remove",
+            "remove character",
+            "pools empty at end"
+          )) {
+            if (-not (Select-String -Path lobby-selftest-stderr.log -Pattern $pattern)) {
+              throw "self-test evidence missing: $pattern"
+            }
+          }
+          $roster = Get-Content (Join-Path $dataDir "roster.json") -Raw | ConvertFrom-Json
+          if (@($roster.characters).Count -ne 0) { throw "roster not empty after self-test CRUD" }
+          if ($roster.next_id -lt 1) { throw "next_id not persisted after self-test" }
+          Start-Sleep -Seconds 3
+          if (Get-Process -Name "lobby-netd" -ErrorAction SilentlyContinue) {
+            throw "lobby-netd outlived the host after self-test exit"
+          }
+          Write-Host "Gate C evidence: full flow ok, netd windowless and gone after exit, next_id=$($roster.next_id)"
       - name: edge-state screenshots 100% and 125% plus state shots (Edge headless, built UI)
         shell: pwsh
         run: |

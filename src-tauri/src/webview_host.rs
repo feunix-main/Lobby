@@ -133,7 +133,17 @@ pub fn create_account_webview(
             .parse()
             .expect("static proxy url shape"),
     )
-    .additional_browser_args(args);
+    .additional_browser_args(args)
+    // Finished-load evidence: "panel load" alone only proves a
+    // navigation was issued, this proves the page completed.
+    .on_page_load({
+        let id = id.to_string();
+        move |_webview, payload| {
+            if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished) {
+                eprintln!("lobby: panel loaded {id} url={}", payload.url());
+            }
+        }
+    });
     let webview = window.add_child(
         builder,
         LogicalPosition::new(rect.x, rect.y),

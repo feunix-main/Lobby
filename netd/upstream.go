@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 	"time"
@@ -58,13 +59,157 @@ func (d closedDialer) kind() string { return "closed" }
 
 // directDialer is only ever installed by an explicit user route
 // choice. It is never a fallback.
-type directDialer struct{ d net.Dialer }
+//
+// SSRF guard (Gate C item 14): a web page in a Direct Character
+// must never reach loopback, LAN, link-local, or other non-public
+// addresses through Lobby — that would turn the account browser
+// into a probe of Feunix's own machine and home network (router
+// admin, Tailscale peers in 100.64.0.0/10, cloud metadata at
+// 169.254.169.254). Hostnames resolve locally (direct means local
+// DNS by definition), every answer is checked, and the dial pins
+// the checked IP literal, so a rebinding second answer can never
+// smuggle a private address past the guard. Public answers are
+// tried in order until one connects (Gate C item 2 fallback).
+// The guard applies only to direct: through a proxy or tunnel the
+// same address names the remote network, not this machine.
+type directDialer struct {
+	d net.Dialer
+	// Test seams; nil in production.
+	lookup func(ctx context.Context, host string) ([]netip.Addr, error)
+	dialIP func(ctx context.Context, addr netip.AddrPort) (net.Conn, error)
+}
+
+// nonPublicPrefixes are the special-use ranges netip's IsPrivate /
+// IsLoopback / IsLinkLocal* do not cover but that must still never
+// be dialed directly: "this host", CGNAT/shared (incl. Tailscale),
+// protocol assignments, documentation, benchmarking, reserved,
+// NAT64/Teredo embeddings of IPv4, and discard/ORCHID space.
+var nonPublicPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("192.0.0.0/24"),
+	netip.MustParsePrefix("192.0.2.0/24"),
+	netip.MustParsePrefix("198.18.0.0/15"),
+	netip.MustParsePrefix("198.51.100.0/24"),
+	netip.MustParsePrefix("203.0.113.0/24"),
+	netip.MustParsePrefix("240.0.0.0/4"),
+	netip.MustParsePrefix("64:ff9b::/96"),
+	netip.MustParsePrefix("64:ff9b:1::/48"),
+	netip.MustParsePrefix("100::/64"),
+	netip.MustParsePrefix("2001::/32"),
+	netip.MustParsePrefix("2001:2::/48"),
+	netip.MustParsePrefix("2001:db8::/32"),
+	netip.MustParsePrefix("2001:10::/28"),
+	netip.MustParsePrefix("fec0::/10"),
+}
+
+// isPublicAddr reports whether ip is a globally routable unicast
+// address a Direct route may dial.
+func isPublicAddr(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	if !ip.IsValid() || ip.IsUnspecified() || ip.IsLoopback() ||
+		ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() || ip.IsMulticast() {
+		return false
+	}
+	for _, p := range nonPublicPrefixes {
+		if p.Contains(ip) {
+			return false
+		}
+	}
+	return true
+}
 
 func (d *directDialer) DialContext(ctx context.Context, addr string) (net.Conn, error) {
-	return d.d.DialContext(ctx, "tcp", addr)
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, fmt.Errorf("direct target: %w", err)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return nil, fmt.Errorf("direct target port %q", portStr)
+	}
+	var addrs []netip.Addr
+	if ip, err := netip.ParseAddr(host); err == nil {
+		addrs = []netip.Addr{ip.Unmap()}
+	} else {
+		lookup := d.lookup
+		if lookup == nil {
+			lookup = func(ctx context.Context, host string) ([]netip.Addr, error) {
+				return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+			}
+		}
+		addrs, err = lookup(ctx, host)
+		if err != nil {
+			// One DNS error (NXDOMAIN included) fails this dial
+			// only; it never latches the route (item 2).
+			return nil, fmt.Errorf("%w: direct DNS for %s: %v", errTarget, host, err)
+		}
+	}
+	public := make([]netip.Addr, 0, len(addrs))
+	seen := map[netip.Addr]bool{}
+	for _, ip := range addrs {
+		ip = ip.Unmap()
+		if isPublicAddr(ip) && !seen[ip] {
+			seen[ip] = true
+			public = append(public, ip)
+		}
+	}
+	if len(public) == 0 {
+		return nil, fmt.Errorf("%w: direct route blocked non-public target %s", errTarget, host)
+	}
+	if len(public) > maxDialAttempts {
+		public = public[:maxDialAttempts]
+	}
+	dialIP := d.dialIP
+	if dialIP == nil {
+		dialIP = func(ctx context.Context, addr netip.AddrPort) (net.Conn, error) {
+			return d.d.DialContext(ctx, "tcp", addr.String())
+		}
+	}
+	var lastErr error
+	for i, ip := range public {
+		attemptCtx, cancel := attemptContext(ctx, len(public)-i)
+		c, err := dialIP(attemptCtx, netip.AddrPortFrom(ip, uint16(port)))
+		cancel()
+		if err == nil {
+			return c, nil
+		}
+		lastErr = err
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	return nil, fmt.Errorf("%w: direct dial %s: %v", errTarget, host, lastErr)
 }
 func (d *directDialer) Close() error { return nil }
 func (d *directDialer) kind() string { return "direct" }
+
+// maxDialAttempts bounds address fallback so a hostname with many
+// answers cannot stretch one dial past its budget.
+const maxDialAttempts = 4
+
+// attemptContext slices the remaining deadline across the attempts
+// still to come, so a dead first address cannot starve the
+// fallback addresses behind it (item 2). One attempt is capped at
+// 5s while fallbacks remain: a live address answers far sooner,
+// and a slow first handshake still gets the remaining budget on
+// the next attempt.
+func attemptContext(ctx context.Context, attemptsLeft int) (context.Context, context.CancelFunc) {
+	deadline, ok := ctx.Deadline()
+	if !ok || attemptsLeft <= 1 {
+		return ctx, func() {}
+	}
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return ctx, func() {}
+	}
+	slice := remaining / time.Duration(attemptsLeft)
+	if slice > 5*time.Second {
+		slice = 5 * time.Second
+	}
+	return context.WithTimeout(ctx, slice)
+}
 
 // httpDialer tunnels through an upstream HTTP CONNECT proxy. The
 // target hostname goes in the CONNECT authority unresolved.
@@ -102,7 +247,11 @@ func (d *httpDialer) DialContext(ctx context.Context, addr string) (net.Conn, er
 	}
 	if status != 200 {
 		c.Close()
-		return nil, fmt.Errorf("http upstream CONNECT refused: status %d", status)
+		// The proxy answered and refused the target (its DNS
+		// NXDOMAIN, target down): a target failure, not a dead
+		// tunnel. It must not latch fail-closed (item 2); only
+		// losing the proxy itself does.
+		return nil, fmt.Errorf("%w: http upstream CONNECT refused: status %d", errTarget, status)
 	}
 	_ = c.SetDeadline(time.Time{})
 	return &bufferedConn{Conn: c, r: br}, nil
@@ -191,7 +340,10 @@ func (d *socks5Dialer) DialContext(ctx context.Context, addr string) (net.Conn, 
 		return fail(fmt.Errorf("socks5 connect reply: %w", err))
 	}
 	if head[0] != 0x05 || head[1] != 0x00 {
-		return fail(fmt.Errorf("socks5 connect refused: reply %d", head[1]))
+		// As with HTTP CONNECT refusal: the proxy is alive and
+		// refused the target (e.g. its DNS NXDOMAIN), so this is
+		// a target failure and must not latch fail-closed.
+		return fail(fmt.Errorf("%w: socks5 connect refused: reply %d", errTarget, head[1]))
 	}
 	// Skip bound address + port.
 	var skip int

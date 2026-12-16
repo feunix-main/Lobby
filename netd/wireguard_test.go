@@ -205,6 +205,11 @@ func startWGPeer(t *testing.T, bind conn.Bind) *wgPeerSide {
 	return &wgPeerSide{dev: dev, netw: netw, cfg: cfg}
 }
 
+// serveFakeDNS answers inside the tunnel. Default: A 10.0.0.2.
+// Gate C names: "nxdomain" gets a real NXDOMAIN (rcode 3),
+// "deadfirst" gets a dead A record before the live one, and
+// "nodata" gets an empty answer. AAAA always gets NODATA (the
+// test tunnel is IPv4-only, like a Proton Free config).
 func serveFakeDNS(c net.PacketConn) {
 	buf := make([]byte, 2048)
 	for {
@@ -216,24 +221,48 @@ func serveFakeDNS(c net.PacketConn) {
 			continue
 		}
 		query := append([]byte{}, buf[:n]...)
-		// Find end of QNAME.
+		// Find end of QNAME and decode it.
 		i := 12
+		var name strings.Builder
 		for i < len(query) && query[i] != 0 {
-			i += int(query[i]) + 1
+			l := int(query[i])
+			if i+1+l > len(query) {
+				break
+			}
+			name.Write(query[i+1 : i+1+l])
+			name.WriteByte('.')
+			i += l + 1
 		}
 		if i+5 > len(query) {
 			continue
 		}
+		qtype := binary.BigEndian.Uint16(query[i+1 : i+3])
 		question := query[12 : i+5]
-		resp := make([]byte, 0, 12+len(question)+16)
+		qname := name.String()
+
+		var answers [][]byte
+		rcode := byte(0x80) // response, no error
+		switch {
+		case strings.Contains(qname, "nxdomain"):
+			rcode = 0x83 // NXDOMAIN
+		case qtype != 1 || strings.Contains(qname, "nodata"):
+			// NODATA: no answers.
+		case strings.Contains(qname, "deadfirst"):
+			answers = [][]byte{{10, 0, 0, 99}, {10, 0, 0, 2}}
+		default:
+			answers = [][]byte{{10, 0, 0, 2}}
+		}
+		resp := make([]byte, 0, 12+len(question)+16*len(answers))
 		resp = append(resp, query[0], query[1]) // id
-		resp = append(resp, 0x81, 0x80)         // response, no error
-		resp = append(resp, 0, 1, 0, 1, 0, 0, 0, 0)
+		resp = append(resp, 0x81, rcode)
+		resp = append(resp, 0, 1, byte(len(answers)>>8), byte(len(answers)), 0, 0, 0, 0)
 		resp = append(resp, question...)
-		resp = append(resp, 0xC0, 0x0C, 0, 1, 0, 1) // name ptr, A, IN
-		resp = append(resp, 0, 0, 0, 60)            // TTL
-		resp = append(resp, 0, 4, 10, 0, 0, 2)      // 10.0.0.2
-		_ = binary.BigEndian
+		for _, a := range answers {
+			resp = append(resp, 0xC0, 0x0C, 0, 1, 0, 1) // name ptr, A, IN
+			resp = append(resp, 0, 0, 0, 60)            // TTL
+			resp = append(resp, 0, 4)
+			resp = append(resp, a...)
+		}
 		c.WriteTo(resp, src)
 	}
 }
