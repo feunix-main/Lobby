@@ -11,7 +11,9 @@
 mod netd;
 mod webview_host;
 
-use lobby_core::{airspace_rect, clamp_to_work_area, snap_logical, Rect, Roster, Tier, Transition};
+use lobby_core::{
+    airspace_rect, clamp_plan, snap_logical, ClampBreaker, Rect, Roster, Tier, Transition,
+};
 use std::sync::{Arc, Mutex};
 use tauri::{Emitter, LogicalPosition, LogicalSize, Manager};
 
@@ -502,9 +504,28 @@ async fn set_airspace(
     Ok(())
 }
 
+thread_local! {
+    /// Circuit breaker bounding clamp corrections; see
+    /// lobby_core::ClampBreaker. A wrong clamp must degrade
+    /// geometry, never freeze the desktop.
+    static CLAMP_BREAKER: std::cell::RefCell<ClampBreaker> =
+        const { std::cell::RefCell::new(ClampBreaker::new()) };
+}
+
 /// Clamp window size/position to the logical work area, including
 /// after a scaling change (150% acceptance item).
-fn clamp_window(window: &tauri::Window) {
+///
+/// The plan compares the OUTER rect but sets the INNER size
+/// (clamped outer minus measured frame delta): feeding the outer
+/// size to `set_size` never converges when the outer window is
+/// taller than the work area at 125% and looped the UI thread
+/// into a Not Responding ghost window (LTSC laptop, 2026-12-16).
+/// Corrections are additionally bounded by a circuit breaker,
+/// re-armed only on a real scale-factor change.
+fn clamp_window(window: &tauri::Window, scale_changed: bool) {
+    if scale_changed {
+        CLAMP_BREAKER.with(|b| b.borrow_mut().rearm());
+    }
     let (Ok(monitor), Ok(scale)) = (window.current_monitor(), window.scale_factor()) else {
         return;
     };
@@ -516,7 +537,11 @@ fn clamp_window(window: &tauri::Window) {
         width: work.size.width as f64 / scale,
         height: work.size.height as f64 / scale,
     };
-    let (Ok(pos), Ok(size)) = (window.outer_position(), window.outer_size()) else {
+    let (Ok(pos), Ok(size), Ok(inner)) = (
+        window.outer_position(),
+        window.outer_size(),
+        window.inner_size(),
+    ) else {
         return;
     };
     let current = Rect {
@@ -525,10 +550,24 @@ fn clamp_window(window: &tauri::Window) {
         width: size.width as f64 / scale,
         height: size.height as f64 / scale,
     };
-    let clamped = clamp_to_work_area(current, work_logical);
-    if clamped != current {
-        let _ = window.set_size(LogicalSize::new(clamped.width, clamped.height));
-        let _ = window.set_position(LogicalPosition::new(clamped.x, clamped.y));
+    let Some(plan) = clamp_plan(
+        current,
+        inner.width as f64 / scale,
+        inner.height as f64 / scale,
+        work_logical,
+        scale,
+    ) else {
+        CLAMP_BREAKER.with(|b| b.borrow_mut().note_converged());
+        return;
+    };
+    if !CLAMP_BREAKER.with(|b| b.borrow_mut().allow_correction()) {
+        return;
+    }
+    if let Some((width, height)) = plan.inner_size {
+        let _ = window.set_size(LogicalSize::new(width, height));
+    }
+    if let Some((x, y)) = plan.position {
+        let _ = window.set_position(LogicalPosition::new(x, y));
     }
 }
 
@@ -877,12 +916,13 @@ fn main() {
             app.manage(PendingUpdate(Mutex::new(None)));
             if let Some(window) = app.get_window("main") {
                 webview_host::apply_dark_caption(&window);
-                clamp_window(&window);
+                clamp_window(&window, false);
                 let w = window.clone();
                 window.on_window_event(move |event| match event {
-                    tauri::WindowEvent::ScaleFactorChanged { .. }
-                    | tauri::WindowEvent::Moved(_)
-                    | tauri::WindowEvent::Resized(_) => clamp_window(&w),
+                    tauri::WindowEvent::ScaleFactorChanged { .. } => clamp_window(&w, true),
+                    tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
+                        clamp_window(&w, false)
+                    }
                     _ => {}
                 });
             }
