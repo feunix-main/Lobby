@@ -54,8 +54,12 @@ type endpoint struct {
 	ownsDial  bool // false for the shared Proton slot dialer
 	state     routeState
 	lastError string
-	conns     map[net.Conn]struct{}
-	closed    bool
+	// Last successful dial through the current upstream; latency
+	// is reported only while active and only from a real dial.
+	lastDialMs int64
+	hasDial    bool
+	conns      map[net.Conn]struct{}
+	closed     bool
 	// generation guard for Proton routes; nil for other routes.
 	guard func() bool
 }
@@ -118,6 +122,7 @@ func (e *endpoint) swap(d dialer, owns bool, state routeState, guard func() bool
 	e.mu.Lock()
 	old, oldOwns := e.dial, e.ownsDial
 	e.dial, e.ownsDial, e.state, e.guard = d, owns, state, guard
+	e.lastDialMs, e.hasDial = 0, false
 	if state != stateFailClosed {
 		e.lastError = ""
 	}
@@ -130,12 +135,18 @@ func (e *endpoint) swap(d dialer, owns bool, state routeState, guard func() bool
 	}
 }
 
-// failClosed kill-switches the endpoint: closed dialer, live
+// failClosedFrom kill-switches the endpoint — closed dialer, live
 // connections cut, state latched until an explicit new route (user
-// retry) is installed. There is no auto-reconnect and no direct
-// fallback.
-func (e *endpoint) failClosed(reason string) {
+// retry) is installed; no auto-reconnect, no direct fallback — but
+// only when the failing dialer is still the installed one. A drop
+// or dial failure from an upstream the user already switched away
+// from must never latch the new route (Gate C item 10 race).
+func (e *endpoint) failClosedFrom(from dialer, reason string) bool {
 	e.mu.Lock()
+	if e.dial != from {
+		e.mu.Unlock()
+		return false
+	}
 	old, oldOwns := e.dial, e.ownsDial
 	e.dial = closedDialer{reason: reason}
 	e.ownsDial = true
@@ -147,21 +158,31 @@ func (e *endpoint) failClosed(reason string) {
 	if oldOwns && old != nil {
 		_ = old.Close()
 	}
+	return true
 }
 
-func (e *endpoint) setState(state routeState) {
+// markActive moves connecting -> active when the dialer that just
+// proved itself (WireGuard handshake, HTTP/SOCKS5 CONNECT success)
+// is still installed. A stale success from a swapped-away upstream
+// changes nothing.
+func (e *endpoint) markActive(from dialer) {
 	e.mu.Lock()
-	// Fail-closed latches: only an explicit swap clears it.
-	if e.state != stateFailClosed {
-		e.state = state
+	if e.dial == from && e.state == stateConnecting {
+		e.state = stateActive
 	}
 	e.mu.Unlock()
 }
 
-func (e *endpoint) status() (routeState, string, string) {
+func (e *endpoint) currentDialer() dialer {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return e.state, e.dial.kind(), e.lastError
+	return e.dial
+}
+
+func (e *endpoint) status() (routeState, string, string, int64, bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.state, e.dial.kind(), e.lastError, e.lastDialMs, e.hasDial
 }
 
 func (e *endpoint) close() {
@@ -221,23 +242,43 @@ func (e *endpoint) authorized(req *http.Request) bool {
 }
 
 // dialUpstream dials through the current upstream, enforcing the
-// Proton generation guard before and after the dial.
-func (e *endpoint) dialUpstream(ctx context.Context, addr string) (net.Conn, error) {
+// Proton generation guard before and after the dial. It returns
+// the dialer used so the caller can attribute success/failure to
+// that exact upstream: a route swapped mid-dial wins, the finished
+// dial is discarded, and its outcome never marks or latches the
+// new route (Gate C item 10).
+func (e *endpoint) dialUpstream(ctx context.Context, addr string) (net.Conn, dialer, error) {
 	e.mu.Lock()
 	d, guard := e.dial, e.guard
 	e.mu.Unlock()
 	if guard != nil && !guard() {
-		return nil, fmt.Errorf("%w: stale slot generation", errFailClosed)
+		return nil, d, fmt.Errorf("%w: stale slot generation", errFailClosed)
 	}
+	start := time.Now()
 	c, err := d.DialContext(ctx, addr)
 	if err != nil {
-		return nil, err
+		return nil, d, err
 	}
 	if guard != nil && !guard() {
 		c.Close()
-		return nil, fmt.Errorf("%w: slot switched during dial", errFailClosed)
+		return nil, d, fmt.Errorf("%w: slot switched during dial", errFailClosed)
 	}
-	return c, nil
+	e.mu.Lock()
+	if e.dial != d {
+		e.mu.Unlock()
+		c.Close()
+		return nil, d, fmt.Errorf("%w: route switched during dial", errFailClosed)
+	}
+	e.lastDialMs = time.Since(start).Milliseconds()
+	e.hasDial = true
+	// A proven upstream is active: WireGuard handshake, HTTP or
+	// SOCKS5 CONNECT success alike. HTTP/SOCKS5 previously sat in
+	// "connecting" forever because nothing transitioned them.
+	if e.state == stateConnecting {
+		e.state = stateActive
+	}
+	e.mu.Unlock()
+	return c, d, nil
 }
 
 func (e *endpoint) handle(c net.Conn) {
@@ -275,25 +316,29 @@ func (e *endpoint) handle(c net.Conn) {
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	up, err := e.dialUpstream(ctx, target)
+	up, used, err := e.dialUpstream(ctx, target)
 	cancel()
 	if err != nil {
 		// Upstream failure is fail-closed evidence, never a direct
 		// retry. Unless the tunnel is healthy and only the target
-		// failed (errTarget), latch closed: the dialer is swapped
-		// out so later requests cannot silently auto-reconnect;
-		// only an explicit user retry installs a new route.
-		// Standby (closed by design) and explicit direct do not latch.
+		// failed (errTarget: NXDOMAIN, refused target, blocked
+		// non-public direct target), latch closed: the dialer is
+		// swapped out so later requests cannot silently
+		// auto-reconnect; only an explicit user retry installs a
+		// new route. Standby (closed by design) and explicit
+		// direct do not latch, and neither does a failure from an
+		// upstream already swapped away (item 10).
 		e.mu.Lock()
-		kind := e.dial.kind()
-		latch := (e.state == stateConnecting || e.state == stateActive) &&
-			kind != "direct" && kind != "closed" && !errors.Is(err, errTarget)
+		latch := e.dial == used &&
+			(e.state == stateConnecting || e.state == stateActive) &&
+			used.kind() != "direct" && used.kind() != "closed" &&
+			!errors.Is(err, errTarget)
 		e.mu.Unlock()
 		// Answer first: latching cuts live connections, including
 		// this one, and the client must see the 502, not a reset.
 		fmt.Fprintf(c, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 		if latch {
-			e.failClosed(err.Error())
+			e.failClosedFrom(used, err.Error())
 		}
 		return
 	}

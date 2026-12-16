@@ -133,7 +133,11 @@ func TestWrongTokenAndBackgroundConnect407(t *testing.T) {
 	m := newManager()
 	port := openTestAccount(t, m, "c-1")
 	target := startEcho(t)
-	if _, err := m.setRoute("c-1", routeConfig{Kind: "direct"}); err != nil {
+	// Working upstream behind the endpoint. (Direct to the
+	// loopback echo is SSRF-blocked since Gate C item 14, so the
+	// success leg rides a fake HTTP proxy like a real pool would.)
+	httpUp := startFakeHTTPProxy(t, target.addr)
+	if _, err := m.setRoute("c-1", routeConfig{Kind: "http", Addr: httpUp.addr}); err != nil {
 		t.Fatal(err)
 	}
 	if code, _ := proxyConnect(t, port, "wrong-token-wrong-token-wrong-token-00", target.addr); code != 407 {
@@ -146,11 +150,11 @@ func TestWrongTokenAndBackgroundConnect407(t *testing.T) {
 	if hits := target.hits.Load(); hits != 0 {
 		t.Fatalf("target hit %d times before valid auth (leak)", hits)
 	}
-	code, conn := proxyConnect(t, port, testToken, target.addr)
+	code, conn := proxyConnect(t, port, testToken, "canary.lobby-test.invalid:8080")
 	if code != 200 {
 		t.Fatalf("correct token: status %d, want 200", code)
 	}
-	if body := getThroughTunnel(t, conn, target.addr); !strings.Contains(body, "echo-ok") {
+	if body := getThroughTunnel(t, conn, "canary.lobby-test.invalid"); !strings.Contains(body, "echo-ok") {
 		t.Fatalf("tunnel body: %q", body)
 	}
 }
@@ -234,19 +238,23 @@ func TestTunnelDownFailClosedNoRetryNoDirect(t *testing.T) {
 	}
 	// Explicit retry (user action) installs a working route on the
 	// same endpoint port + token.
-	if _, err := m.setRoute("c-1", routeConfig{Kind: "direct"}); err != nil {
+	httpUp := startFakeHTTPProxy(t, target.addr)
+	if _, err := m.setRoute("c-1", routeConfig{Kind: "http", Addr: httpUp.addr}); err != nil {
 		t.Fatal(err)
 	}
-	code, conn := proxyConnect(t, port, testToken, target.addr)
+	code, conn := proxyConnect(t, port, testToken, "canary.lobby-test.invalid:8080")
 	if code != 200 {
 		t.Fatalf("after retry: status %d, want 200", code)
 	}
-	getThroughTunnel(t, conn, target.addr)
+	getThroughTunnel(t, conn, "canary.lobby-test.invalid")
 }
 
 // Hot-swap behind the stable endpoint: SOCKS5 (domain form, remote
 // DNS) -> HTTP CONNECT upstream (hostname authority) -> direct ->
-// closed, all on the same port with the same token.
+// closed, all on the same port with the same token. A proven
+// HTTP/SOCKS5 upstream reads active with real latency, never stuck
+// in connecting (Gate C item 10); direct to loopback is blocked
+// (item 14).
 func TestHotSwapUpstreamsStableEndpoint(t *testing.T) {
 	m := newManager()
 	port := openTestAccount(t, m, "c-1")
@@ -266,6 +274,9 @@ func TestHotSwapUpstreamsStableEndpoint(t *testing.T) {
 	if got := socks.lastDomain(); got != "canary.lobby-test.invalid" {
 		t.Fatalf("socks5 received %q, want unresolved hostname (remote DNS)", got)
 	}
+	if st := m.status()["accounts"].([]accountStatus)[0]; st.State != stateActive || st.Kind != "socks5" || st.LatencyMs == nil {
+		t.Fatalf("socks5 status %+v, want active socks5 with latency", st)
+	}
 
 	httpUp := startFakeHTTPProxy(t, target.addr)
 	if _, err := m.setRoute("c-1", routeConfig{Kind: "http", Addr: httpUp.addr}); err != nil {
@@ -279,15 +290,26 @@ func TestHotSwapUpstreamsStableEndpoint(t *testing.T) {
 	if got := httpUp.lastAuthority(); got != "canary.lobby-test.invalid:8080" {
 		t.Fatalf("http upstream authority %q, want unresolved hostname", got)
 	}
+	if st := m.status()["accounts"].([]accountStatus)[0]; st.State != stateActive || st.Kind != "http" || st.LatencyMs == nil {
+		t.Fatalf("http status %+v, want active http with latency", st)
+	}
 
+	// Direct: the loopback echo is now a blocked non-public
+	// target (item 14) — 502, zero new hits, state stays direct
+	// (a blocked target never latches the route).
+	hitsDirect := target.hits.Load()
 	if _, err := m.setRoute("c-1", routeConfig{Kind: "direct"}); err != nil {
 		t.Fatal(err)
 	}
-	code, conn = proxyConnect(t, port, testToken, target.addr)
-	if code != 200 {
-		t.Fatalf("direct route: status %d, want 200", code)
+	if code, _ := proxyConnect(t, port, testToken, target.addr); code != 502 {
+		t.Fatalf("direct route to loopback: status %d, want 502 blocked", code)
 	}
-	getThroughTunnel(t, conn, target.addr)
+	if target.hits.Load() != hitsDirect {
+		t.Fatal("direct route reached loopback target (SSRF guard failed)")
+	}
+	if st := m.status()["accounts"].([]accountStatus)[0]; st.State != stateDirect {
+		t.Fatalf("direct status %+v, want direct after blocked target", st)
+	}
 
 	hitsBefore := target.hits.Load()
 	if _, err := m.setRoute("c-1", routeConfig{Kind: "closed"}); err != nil {
@@ -331,19 +353,20 @@ func TestDaemonRestartSamePortTokenAndTheft(t *testing.T) {
 	bin := buildDaemon(t)
 	port := freePinnedPort(t)
 	target := startEcho(t)
+	httpUp := startFakeHTTPProxy(t, target.addr)
 
 	d1 := startDaemon(t, bin)
 	if r := d1.call(t, "open_account", map[string]any{"id": "c-1", "port": port, "token": testToken}); r.Error != nil {
 		t.Fatalf("open_account: %+v", r.Error)
 	}
-	if r := d1.call(t, "set_route", map[string]any{"id": "c-1", "route": map[string]any{"kind": "direct"}}); r.Error != nil {
+	if r := d1.call(t, "set_route", map[string]any{"id": "c-1", "seq": 7, "route": map[string]any{"kind": "http", "addr": httpUp.addr}}); r.Error != nil {
 		t.Fatalf("set_route: %+v", r.Error)
 	}
-	code, conn := proxyConnect(t, port, testToken, target.addr)
+	code, conn := proxyConnect(t, port, testToken, "canary.lobby-test.invalid:8080")
 	if code != 200 {
 		t.Fatalf("before crash: status %d", code)
 	}
-	getThroughTunnel(t, conn, target.addr)
+	getThroughTunnel(t, conn, "canary.lobby-test.invalid")
 
 	// Crash, then restart: same port, same token must work.
 	d1.cmd.Process.Kill()
@@ -353,14 +376,14 @@ func TestDaemonRestartSamePortTokenAndTheft(t *testing.T) {
 	if r := d2.call(t, "open_account", map[string]any{"id": "c-1", "port": port, "token": testToken}); r.Error != nil {
 		t.Fatalf("reopen after crash: %+v", r.Error)
 	}
-	if r := d2.call(t, "set_route", map[string]any{"id": "c-1", "route": map[string]any{"kind": "direct"}}); r.Error != nil {
+	if r := d2.call(t, "set_route", map[string]any{"id": "c-1", "seq": 8, "route": map[string]any{"kind": "http", "addr": httpUp.addr}}); r.Error != nil {
 		t.Fatalf("set_route after crash: %+v", r.Error)
 	}
-	code, conn = proxyConnect(t, port, testToken, target.addr)
+	code, conn = proxyConnect(t, port, testToken, "canary.lobby-test.invalid:8080")
 	if code != 200 {
 		t.Fatalf("after restart same port/token: status %d", code)
 	}
-	getThroughTunnel(t, conn, target.addr)
+	getThroughTunnel(t, conn, "canary.lobby-test.invalid")
 	d2.call(t, "shutdown", nil)
 	d2.cmd.Wait()
 
@@ -427,7 +450,14 @@ func startFakeSocks5(t *testing.T, target string) *fakeSocks5 {
 					io.ReadFull(c, dom)
 					f.mu.Lock()
 					f.dom = string(dom[:len(dom)-2])
+					domStr := f.dom
 					f.mu.Unlock()
+					// Gate C: target refusal (proxy-side
+					// NXDOMAIN) must not latch the route.
+					if strings.Contains(domStr, "nxdomain") {
+						c.Write([]byte{0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+						return
+					}
 				}
 				up, err := net.Dial("tcp", target)
 				if err != nil {
@@ -479,6 +509,12 @@ func startFakeHTTPProxy(t *testing.T, target string) *fakeHTTPProxy {
 				f.mu.Lock()
 				f.auth = req.Host
 				f.mu.Unlock()
+				// Gate C: target refusal (proxy-side NXDOMAIN)
+				// must not latch the route.
+				if strings.Contains(req.Host, "nxdomain") {
+					fmt.Fprintf(c, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+					return
+				}
 				up, err := net.Dial("tcp", target)
 				if err != nil {
 					return

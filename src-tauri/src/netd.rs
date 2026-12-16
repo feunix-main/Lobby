@@ -324,10 +324,14 @@ impl NetdClient {
         );
     }
 
-    pub fn set_route(&self, id: &str, route: &RouteConfig) -> Result<String, String> {
+    /// `seq` is the host's monotonic route-intent sequence: netd
+    /// drops a set_route whose sequence is older than the newest
+    /// it applied, so racing route changes can never install in
+    /// the wrong order (Gate C item 10).
+    pub fn set_route(&self, id: &str, route: &RouteConfig, seq: u64) -> Result<String, String> {
         let result = self.call(
             "set_route",
-            serde_json::json!({"id": id, "route": route}),
+            serde_json::json!({"id": id, "route": route, "seq": seq}),
             Duration::from_secs(10),
         )?;
         Ok(result
