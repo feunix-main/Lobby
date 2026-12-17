@@ -21,6 +21,7 @@ import {
   WakeView,
   WarmCapView,
 } from "./edge";
+import { externalLinkEdge, isHttpUrl } from "./external";
 import {
   isTopBandUpdate,
   type UpdateCheckResult,
@@ -741,13 +742,17 @@ export function App() {
       // A2: host intercepts NewWindowRequested and asks here;
       // nothing opens in the system browser automatically.
       listen<{ url: string; id: string }>("external-link", (event) => {
-        setEdge({
-          kind: "external",
-          url: event.payload.url,
-          name:
-            charactersRef.current.find((c) => c.id === event.payload.id)
-              ?.name ?? "Character",
-        });
+        // P1 TOCTOU: never overwrite a dialog already shown, and
+        // never surface a non-http(s) link for confirmation.
+        setEdge((current) =>
+          externalLinkEdge<EdgeView>(current, {
+            kind: "external" as const,
+            url: event.payload.url,
+            name:
+              charactersRef.current.find((c) => c.id === event.payload.id)
+                ?.name ?? "Character",
+          }),
+        );
       }),
       listen<{ percent: number | null }>("update-progress", (event) => {
         setUpdate((prev) =>
@@ -1538,12 +1543,15 @@ export function App() {
                     characterName={edge.name}
                     url={edge.url}
                     onOpen={() => {
-                      if (inTauri) {
-                        void invoke("open_external", { url: edge.url }).catch(
+                      // Bind to the URL rendered in this dialog,
+                      // captured now; re-validate before opening.
+                      const url = edge.url;
+                      setEdge(null);
+                      if (inTauri && isHttpUrl(url)) {
+                        void invoke("open_external", { url }).catch(
                           () => {},
                         );
                       }
-                      setEdge(null);
                     }}
                     onCopy={() => {
                       const url = edge.url;

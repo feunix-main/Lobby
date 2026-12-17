@@ -210,7 +210,7 @@ jobs:
         run: |
           pnpm install --frozen-lockfile
           pnpm exec biome ci .
-          node --test src/update.test.ts
+          node --test src/update.test.ts src/external.test.ts
           pnpm run build
   windows:
     runs-on: windows-latest
