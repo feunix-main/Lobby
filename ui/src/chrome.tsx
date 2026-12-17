@@ -227,7 +227,18 @@ export function PoolsView({
  * Refreshes every time the view opens; an empty log says so
  * plainly instead of inventing lines. Feedback is inline,
  * never a floating notification. */
+const QA_LOG_LINES = [
+  "2026-12-17T05:56:04.266Z seq=1 level=info event=app.start version=0.2.3 os=windows arch=x86_64",
+  "2026-12-17T05:56:04.273Z seq=3 level=info event=netd.spawn result=ok restart=false",
+  "2026-12-17T05:56:04.799Z seq=9 level=info event=panel.create id=c-1 target=muse.ai/",
+  "2026-12-17T05:56:09.314Z seq=18 level=info event=quota.probe.start id=c-1 name=Zen",
+  "2026-12-17T05:56:11.902Z seq=19 level=info event=quota.probe.ok id=c-1 name=Zen used_percent=42 path=preload scripts=31 elapsed_ms=2588",
+  "2026-12-17T05:57:04.310Z seq=24 level=info event=route.applied id=c-1 kind=wireguard latency_ms=212",
+].join("\n");
+
 export function LogsView() {
+  const qaPopulated =
+    new URLSearchParams(window.location.search).get("qa") === "logs-populated";
   const [text, setText] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
@@ -236,8 +247,11 @@ export function LogsView() {
   const load = useCallback(async () => {
     if (!("__TAURI_INTERNALS__" in window)) {
       // Browser preview has no host log; show the honest empty
-      // state instead of an error or invented lines.
-      setText("");
+      // state instead of an error or invented lines. The
+      // qa=logs-populated fixture exists only so visual QA can
+      // see the filled slab; it never appears in the app.
+      setText(qaPopulated ? QA_LOG_LINES : "");
+      if (qaPopulated) setCopied(true);
       return;
     }
     try {
@@ -248,7 +262,7 @@ export function LogsView() {
       setText(null);
       setError("Logs could not be read from the host.");
     }
-  }, []);
+  }, [qaPopulated]);
 
   useEffect(() => {
     void load();

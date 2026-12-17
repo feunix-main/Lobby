@@ -577,8 +577,11 @@ export function App() {
       : null,
   );
   const [view, setView] = useState<ChromeView | null>(
-    qa === "settings" || qa === "pools" || qa === "logs"
-      ? (qa as ChromeView)
+    qa === "settings" ||
+      qa === "pools" ||
+      qa === "logs" ||
+      qa === "logs-populated"
+      ? ((qa === "logs-populated" ? "logs" : qa) as ChromeView)
       : qa?.startsWith("update-")
         ? "settings"
         : qa === "overflow"

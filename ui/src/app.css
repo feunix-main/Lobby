@@ -258,6 +258,15 @@ body::after {
 .chrome-button:hover {
   box-shadow: var(--shadow-raised-hover);
 }
+.chrome-button:disabled {
+  color: var(--ink4);
+  box-shadow: none;
+  cursor: default;
+  opacity: 0.55;
+}
+.chrome-button:disabled:hover {
+  box-shadow: none;
+}
 .chrome-button-primary {
   background: var(--accent);
   color: var(--accent-ink);
