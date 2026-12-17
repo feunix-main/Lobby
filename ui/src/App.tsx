@@ -542,6 +542,51 @@ type EdgeView =
   | { kind: "external"; url: string; name: string }
   | { kind: "wake-failed"; id: string; name: string };
 
+/** One top-band notice: diamond, one line, at most one action.
+ * Every band state (fail-closed, offline, updater, routine
+ * notice) renders through this so the markup exists once. */
+function BandNotice({
+  text,
+  alert = false,
+  actionLabel,
+  onAction,
+}: {
+  text: string;
+  alert?: boolean;
+  actionLabel?: string | undefined;
+  onAction?: (() => void) | undefined;
+}) {
+  return (
+    <>
+      <span
+        className="inline-block h-[5px] w-[5px] shrink-0 rotate-45"
+        style={{ background: "var(--plum-diamond)" }}
+        aria-hidden="true"
+      />
+      <span
+        className="min-w-0 flex-1 truncate"
+        style={{ color: "var(--plum-ink)" }}
+        role={alert ? "alert" : undefined}
+      >
+        {text}
+      </span>
+      {actionLabel && onAction ? (
+        <button
+          type="button"
+          className="info-bar-action pressable shrink-0 border border-transparent px-2 py-0.5"
+          style={{
+            borderRadius: "var(--r-sm)",
+            color: "var(--plum-dim)",
+          }}
+          onClick={onAction}
+        >
+          {actionLabel}
+        </button>
+      ) : null}
+    </>
+  );
+}
+
 export function App() {
   const paperBRef = useRef<HTMLDivElement>(null);
   const seqRef = useRef(10);
@@ -1267,139 +1312,55 @@ export function App() {
           aria-live="polite"
         >
           {failClosed ? (
-            <>
-              <span
-                className="inline-block h-[5px] w-[5px] shrink-0 rotate-45"
-                style={{ background: "var(--plum-diamond)" }}
-                aria-hidden="true"
-              />
-              <span
-                className="min-w-0 flex-1 truncate"
-                style={{ color: "var(--plum-ink)" }}
-                role="alert"
-              >
-                Tunnel dropped · Session paused — direct traffic blocked
-              </span>
-              <button
-                type="button"
-                className="info-bar-action pressable shrink-0 border border-transparent px-2 py-0.5"
-                style={{
-                  borderRadius: "var(--r-sm)",
-                  color: "var(--plum-dim)",
-                }}
-                onClick={retryFailClosed}
-              >
-                Retry connection
-              </button>
-            </>
+            <BandNotice
+              alert
+              text="Tunnel dropped · Session paused — direct traffic blocked"
+              actionLabel="Retry connection"
+              onAction={retryFailClosed}
+            />
           ) : offline ? (
-            <>
-              <span
-                className="inline-block h-[5px] w-[5px] shrink-0 rotate-45"
-                style={{ background: "var(--plum-diamond)" }}
-                aria-hidden="true"
-              />
-              <span
-                className="min-w-0 flex-1 truncate"
-                style={{ color: "var(--plum-ink)" }}
-                role="alert"
-              >
-                Network offline · Sessions paused — direct traffic blocked
-              </span>
-              <button
-                type="button"
-                className="info-bar-action pressable shrink-0 border border-transparent px-2 py-0.5"
-                style={{
-                  borderRadius: "var(--r-sm)",
-                  color: "var(--plum-dim)",
-                }}
-                onClick={() => setOffline(!navigator.onLine)}
-              >
-                Retry connection
-              </button>
-            </>
+            <BandNotice
+              alert
+              text="Network offline · Sessions paused — direct traffic blocked"
+              actionLabel="Retry connection"
+              onAction={() => setOffline(!navigator.onLine)}
+            />
           ) : view === null && isTopBandUpdate(update) ? (
-            <>
-              <span
-                className="inline-block h-[5px] w-[5px] shrink-0 rotate-45"
-                style={{ background: "var(--plum-diamond)" }}
-                aria-hidden="true"
-              />
-              <span
-                className="min-w-0 flex-1 truncate"
-                style={{ color: "var(--plum-ink)" }}
-              >
-                {update.kind === "available"
+            <BandNotice
+              text={
+                update.kind === "available"
                   ? `Lobby ${update.version} is available.`
                   : update.kind === "downloading"
                     ? `Downloading Lobby ${update.version}${update.percent === null ? "…" : ` · ${update.percent}%`}`
                     : update.kind === "ready"
                       ? "Update ready. Restart Lobby to install it."
-                      : "Update not verified — not installed."}
-              </span>
-              {update.kind === "available" ? (
-                <button
-                  type="button"
-                  className="info-bar-action pressable shrink-0 border border-transparent px-2 py-0.5"
-                  style={{
-                    borderRadius: "var(--r-sm)",
-                    color: "var(--plum-dim)",
-                  }}
-                  onClick={updateDownload}
-                >
-                  Download
-                </button>
-              ) : update.kind === "ready" ? (
-                <button
-                  type="button"
-                  className="info-bar-action pressable shrink-0 border border-transparent px-2 py-0.5"
-                  style={{
-                    borderRadius: "var(--r-sm)",
-                    color: "var(--plum-dim)",
-                  }}
-                  onClick={updateRestart}
-                >
-                  Restart now
-                </button>
-              ) : update.kind === "failed" ? (
-                <button
-                  type="button"
-                  className="info-bar-action pressable shrink-0 border border-transparent px-2 py-0.5"
-                  style={{
-                    borderRadius: "var(--r-sm)",
-                    color: "var(--plum-dim)",
-                  }}
-                  onClick={updateCheck}
-                >
-                  Try again
-                </button>
-              ) : null}
-            </>
+                      : "Update not verified — not installed."
+              }
+              actionLabel={
+                update.kind === "available"
+                  ? "Download"
+                  : update.kind === "ready"
+                    ? "Restart now"
+                    : update.kind === "failed"
+                      ? "Try again"
+                      : undefined
+              }
+              onAction={
+                update.kind === "available"
+                  ? updateDownload
+                  : update.kind === "ready"
+                    ? updateRestart
+                    : update.kind === "failed"
+                      ? updateCheck
+                      : undefined
+              }
+            />
           ) : notice ? (
-            <>
-              <span
-                className="inline-block h-[5px] w-[5px] shrink-0 rotate-45"
-                style={{ background: "var(--plum-diamond)" }}
-                aria-hidden="true"
-              />
-              <span
-                className="min-w-0 flex-1 truncate"
-                style={{ color: "var(--plum-ink)" }}
-              >
-                {notice}
-              </span>
-              <button
-                type="button"
-                className="info-bar-action pressable shrink-0 border border-transparent px-2 py-0.5"
-                style={{
-                  borderRadius: "var(--r-sm)",
-                  color: "var(--plum-dim)",
-                }}
-                onClick={() => setNotice(null)}
-              >
-                Dismiss
-              </button>
-            </>
+            <BandNotice
+              text={notice}
+              actionLabel="Dismiss"
+              onAction={() => setNotice(null)}
+            />
           ) : null}
         </div>
         {/* Concentric cutout: radius 11px, moat Layer 0, 5px all
@@ -1660,23 +1621,7 @@ export function App() {
                 </p>
                 <p className="text-ink4">
                   {active
-                    ? `Tier ${active.tier} · ${
-                        active.routing === "active"
-                          ? active.route_kind === "http" ||
-                            active.route_kind === "socks5"
-                            ? `Proxy Active${active.latency_ms === null ? "" : ` · ${active.latency_ms} ms`}`
-                            : `Proton Active Tunnel${active.latency_ms === null ? "" : ` · ${active.latency_ms} ms`}`
-                          : active.routing === "direct"
-                            ? "Direct"
-                            : active.routing === "fail_closed"
-                              ? "Fail-Closed"
-                              : active.routing === "connecting"
-                                ? active.route_kind === "http" ||
-                                  active.route_kind === "socks5"
-                                  ? "Proxy Connecting"
-                                  : "Proton Connecting"
-                                : "Proton Standby"
-                      }`
+                    ? `${active.tier} · ${routingLabel(active)}`
                     : "Add a character to begin"}
                 </p>
               </section>

@@ -19,6 +19,12 @@ import (
 	"time"
 )
 
+// setRoute is the unsequenced test form; the host always sends
+// a sequence via setRouteSeq.
+func (m *manager) setRoute(id string, route routeConfig) (routeState, error) {
+	return m.setRouteSeq(id, route, 0)
+}
+
 const testToken = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
 // freePinnedPort finds a free port inside the pinned account range.
@@ -115,13 +121,13 @@ func openTestAccount(t *testing.T, m *manager, id string) int {
 	return port
 }
 
-func TestPingPong(t *testing.T) {
+func TestServeStatus(t *testing.T) {
 	var out bytes.Buffer
-	in := strings.NewReader("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n")
+	in := strings.NewReader("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"status\"}\n")
 	if err := serve(in, &out, newManager()); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), `"result":"pong"`) {
+	if !strings.Contains(out.String(), `"accounts":[]`) {
 		t.Fatalf("unexpected output: %s", out.String())
 	}
 }

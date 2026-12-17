@@ -110,12 +110,6 @@ func (m *manager) closeAccount(id string) {
 	acct.ep.close()
 }
 
-// setRoute is the unsequenced internal form (tests, startup
-// defaults). The host always sends a sequence via setRouteSeq.
-func (m *manager) setRoute(id string, route routeConfig) (routeState, error) {
-	return m.setRouteSeq(id, route, 0)
-}
-
 // setRouteSeq hot-swaps the upstream behind the account's stable
 // endpoint. Validation happens before any swap, so a bad config
 // leaves the previous route untouched and returns an error. The
@@ -354,8 +348,6 @@ func serve(in io.Reader, out io.Writer, m *manager) error {
 			continue
 		}
 		switch req.Method {
-		case "ping":
-			reply(req.ID, "pong", nil)
 		case "open_account":
 			var p struct {
 				ID      string `json:"id"`

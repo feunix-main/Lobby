@@ -57,8 +57,8 @@ jobs:
           ! grep -rn "<select" ui/src
           grep -q "memo(function CharacterRow" ui/src/App.tsx
           grep -q "Standby" ui/src/App.tsx
-          grep -qF 'Tier ${active.tier}' ui/src/App.tsx
-          grep -q "Proton Active Tunnel" ui/src/App.tsx
+          grep -q "function routingLabel" ui/src/App.tsx
+          grep -q "routingLabel(active)" ui/src/App.tsx
           grep -q "Proton Standby" ui/src/App.tsx
           # DESIGN.md section 4: zero notifications in the 272px
           # sidebar. No notification library, component, or call may
@@ -107,7 +107,14 @@ jobs:
           grep -q "rename_character" ui/src/App.tsx
           # Gate A: per-Character URL, profile delete, pool route
           # close, atomic persist. No about:blank panel remains.
-          grep -q "navigate_character" src-tauri/src/main.rs
+          grep -q "navigate_account" src-tauri/src/main.rs
+          # Cleanup (0.2.4): dead IPC commands stay gone; the
+          # UI has no caller for them and set_route bypassed
+          # pool assignment.
+          ! grep -q "navigate_character" src-tauri/src/main.rs
+          ! grep -q "async fn set_route" src-tauri/src/main.rs
+          grep -q "async fn audited" src-tauri/src/main.rs
+          grep -q "function BandNotice" ui/src/App.tsx
           grep -q "character-url" ui/src/App.tsx
           grep -q "pending_deletes" src-tauri/src/main.rs
           grep -q "route.closed" src-tauri/src/main.rs
