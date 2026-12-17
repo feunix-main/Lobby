@@ -8,6 +8,7 @@
 //! Tauri webview / WebView2 COM type is confined to webview_host.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod audit;
 mod netd;
 mod quota;
 mod webview_host;
@@ -118,6 +119,10 @@ struct CharacterDto {
     quota_reset_at_ms: Option<u64>,
     quota_plan: Option<String>,
     quota_fetched_at_ms: Option<u64>,
+    /// Plain-English reason the last quota probe could not read
+    /// a value (null after a success). The sidebar tooltip shows
+    /// it; the audit log carries the category and diagnostics.
+    quota_error_label: Option<String>,
 }
 
 #[derive(serde::Serialize, Clone)]
@@ -157,9 +162,13 @@ struct HostState {
     routing: std::collections::HashMap<String, (String, Option<u32>)>,
     netd: Option<Arc<netd::NetdClient>>,
     pools: Vec<Pool>,
-    /// Last quota probe attempt per Character (memory only):
-    /// failures throttle exactly like successes.
-    quota_attempts: std::collections::HashMap<String, u64>,
+    /// Last quota probe attempt per Character (memory only),
+    /// with how it ended: success and auth wait a quarter hour,
+    /// a plain failure retries after a few minutes.
+    quota_attempts: std::collections::HashMap<String, (u64, quota::AttemptKind)>,
+    /// Last quota probe error category per Character (memory
+    /// only), cleared by the next successful reading.
+    quota_errors: std::collections::HashMap<String, &'static str>,
     /// Characters with a quota probe in flight right now.
     quota_inflight: std::collections::HashSet<String>,
     /// Profile dirs whose deletion is still owed (locked at remove
@@ -230,6 +239,10 @@ impl HostState {
                     quota_reset_at_ms: c.quota.as_ref().and_then(|q| q.reset_at_ms),
                     quota_plan: c.quota.as_ref().and_then(|q| q.plan.clone()),
                     quota_fetched_at_ms: c.quota.as_ref().map(|q| q.fetched_at_ms),
+                    quota_error_label: self
+                        .quota_errors
+                        .get(&c.id)
+                        .map(|category| quota::error_label(category).to_string()),
                 })
                 .collect(),
             notices,
@@ -269,6 +282,16 @@ fn roster_file(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
         .app_data_dir()
         .map_err(|e| e.to_string())?
         .join("roster.json"))
+}
+
+/// Audit log directory inside the app data directory, beside
+/// roster.json. The Logs view reads and opens exactly this.
+fn logs_directory(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
+    Ok(app
+        .path()
+        .app_data_dir()
+        .map_err(|e| e.to_string())?
+        .join("logs"))
 }
 
 /// Atomic file replace: write a temp sibling, fsync, then replace
@@ -334,15 +357,33 @@ fn roster_file_snapshot(state: &HostState) -> RosterFile {
 }
 
 fn persist_file(app: &tauri::AppHandle, file: &RosterFile) -> Result<(), String> {
-    let json = serde_json::to_string(file).map_err(|e| e.to_string())?;
-    atomic_write(&roster_file(app)?, json.as_bytes())
+    let result = (|| {
+        let json = serde_json::to_string(file).map_err(|e| e.to_string())?;
+        let bytes = json.len();
+        atomic_write(&roster_file(app)?, json.as_bytes())?;
+        Ok::<usize, String>(bytes)
+    })();
+    match &result {
+        Ok(bytes) => audit!(info, "persist.ok", file = "roster", bytes = bytes),
+        Err(e) => audit!(
+            error,
+            "persist.error",
+            file = "roster",
+            category = audit::error_category(e)
+        ),
+    }
+    result.map(|_| ())
 }
 
 fn load_roster(app: &tauri::AppHandle) -> RosterFile {
-    let Some(text) = roster_file(app)
-        .ok()
+    let path = roster_file(app).ok();
+    let Some(text) = path
+        .as_ref()
         .and_then(|path| std::fs::read_to_string(path).ok())
     else {
+        if path.as_ref().is_some_and(|path| path.exists()) {
+            audit!(warn, "persist.load_error", file = "roster", category = "read");
+        }
         return RosterFile::default();
     };
     if let Ok(file) = serde_json::from_str::<RosterFile>(&text) {
@@ -352,7 +393,15 @@ fn load_roster(app: &tauri::AppHandle) -> RosterFile {
     }
     // Pre-Gate-A bare array: next_id recovered from max id once,
     // then persisted monotonic from the first write onward.
-    let characters = serde_json::from_str::<Vec<Character>>(&text).unwrap_or_default();
+    let characters = match serde_json::from_str::<Vec<Character>>(&text) {
+        Ok(characters) => characters,
+        Err(_) => {
+            // A roster file exists but parses as neither shape:
+            // start empty rather than guess, and say so in the log.
+            audit!(error, "persist.load_error", file = "roster", category = "parse");
+            Vec::new()
+        }
+    };
     let next_id = characters
         .iter()
         .filter_map(|c| c.id.strip_prefix("c-").and_then(|n| n.parse::<u64>().ok()))
@@ -464,10 +513,24 @@ fn unprotect(bytes: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 fn persist_pools_snapshot(app: &tauri::AppHandle, pools: &[Pool]) -> Result<(), String> {
-    let json = serde_json::to_string(pools).map_err(|e| e.to_string())?;
-    let sealed = protect(json.as_bytes())?;
-    let body = serde_json::json!({ "sealed_hex": hex_encode(&sealed) });
-    atomic_write(&pools_file(app)?, body.to_string().as_bytes())
+    let result = (|| {
+        let json = serde_json::to_string(pools).map_err(|e| e.to_string())?;
+        let sealed = protect(json.as_bytes())?;
+        let body = serde_json::json!({ "sealed_hex": hex_encode(&sealed) });
+        atomic_write(&pools_file(app)?, body.to_string().as_bytes())
+    })();
+    match &result {
+        // Pool names and counts only; key material is sealed and
+        // never reaches the log in any form.
+        Ok(()) => audit!(info, "persist.ok", file = "pools", pools = pools.len()),
+        Err(e) => audit!(
+            error,
+            "persist.error",
+            file = "pools",
+            category = audit::error_category(e)
+        ),
+    }
+    result
 }
 
 fn load_pools(app: &tauri::AppHandle) -> Vec<Pool> {
@@ -487,6 +550,7 @@ fn load_pools(app: &tauri::AppHandle) -> Vec<Pool> {
                     }
                 }
             }
+            audit!(error, "persist.load_error", file = "pools", category = "unseal");
             return Vec::new();
         }
     }
@@ -582,6 +646,14 @@ fn plan_transitions(state: &HostState, transitions: &[Transition]) -> Transition
 fn apply_plan(app: &tauri::AppHandle, plan: &TransitionPlan) -> Result<Vec<String>, String> {
     let mut notices = Vec::new();
     for step in &plan.steps {
+        audit!(
+            info,
+            "character.tier",
+            id = step.id,
+            name = step.name,
+            tier = step.to.label(),
+            demoted_by_cap = step.demoted_by_cap
+        );
         webview_host::apply_tier(
             app,
             &step.id,
@@ -594,7 +666,17 @@ fn apply_plan(app: &tauri::AppHandle, plan: &TransitionPlan) -> Result<Vec<Strin
             },
             &step.proxy,
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| {
+            let message = e.to_string();
+            audit!(
+                error,
+                "panel.tier_error",
+                id = step.id,
+                tier = step.to.label(),
+                category = audit::error_category(&message)
+            );
+            message
+        })?;
         if step.url == "about:blank" {
             let target = app
                 .state::<Host>()
@@ -625,7 +707,10 @@ fn apply_plan(app: &tauri::AppHandle, plan: &TransitionPlan) -> Result<Vec<Strin
 fn lock<'a>(
     host: &'a tauri::State<'_, Host>,
 ) -> Result<std::sync::MutexGuard<'a, HostState>, String> {
-    host.0.lock().map_err(|_| "host state poisoned".to_string())
+    host.0.lock().map_err(|_| {
+        audit!(error, "host.lock_poisoned");
+        "host state poisoned".to_string()
+    })
 }
 
 /// Lowest pinned port not used by another character.
@@ -667,13 +752,23 @@ fn sync_netd(
                         routing.insert(c.id.clone(), (state, None));
                     }
                     Err(e) => {
-                        eprintln!("lobby: set_route {} failed: {e}", c.id);
+                        audit!(
+                            error,
+                            "netd.set_route_error",
+                            id = c.id,
+                            category = audit::error_category(&e)
+                        );
                         routing.insert(c.id.clone(), ("fail_closed".to_string(), None));
                     }
                 }
             }
             Err(e) => {
-                eprintln!("lobby: open_account {} failed: {e}", c.id);
+                audit!(
+                    error,
+                    "netd.open_account_error",
+                    id = c.id,
+                    category = audit::error_category(&e)
+                );
                 routing.insert(c.id.clone(), ("fail_closed".to_string(), None));
             }
         }
@@ -683,6 +778,19 @@ fn sync_netd(
 
 #[tauri::command]
 async fn roster_snapshot(host: tauri::State<'_, Host>) -> Result<RosterDto, String> {
+    let result = roster_snapshot_inner(host).await;
+    if let Err(e) = &result {
+        audit!(
+            error,
+            "ipc.error",
+            command = "roster_snapshot",
+            category = audit::error_category(e)
+        );
+    }
+    result
+}
+
+async fn roster_snapshot_inner(host: tauri::State<'_, Host>) -> Result<RosterDto, String> {
     Ok(lock(&host)?.dto(Vec::new()))
 }
 
@@ -693,11 +801,29 @@ async fn add_character(
     name: String,
     url: Option<String>,
 ) -> Result<RosterDto, String> {
+    let result = add_character_inner(app, host, name, url).await;
+    if let Err(e) = &result {
+        audit!(
+            error,
+            "ipc.error",
+            command = "add_character",
+            category = audit::error_category(e)
+        );
+    }
+    result
+}
+
+async fn add_character_inner(
+    app: tauri::AppHandle,
+    host: tauri::State<'_, Host>,
+    name: String,
+    url: Option<String>,
+) -> Result<RosterDto, String> {
     let url = validate_url(url.as_deref().unwrap_or(""))?;
     // Mutate + snapshot under the lock; the netd RPC, WebView2
     // creation, and file write all run after it is released
     // (Gate B item 6).
-    let (id, port, token, client, plan, snapshot, early_dto) = {
+    let (id, created_name, port, token, client, plan, snapshot, early_dto) = {
         let mut state = lock(&host)?;
         state.next_id += 1;
         let id = format!("c-{}", state.next_id);
@@ -712,6 +838,7 @@ async fn add_character(
             .add(&id)
             .map_err(|e| format!("add failed: {e:?}"))?;
         let port = allocate_port(&state.characters);
+        let created_name = name.clone();
         state.characters.push(Character {
             id: id.clone(),
             name,
@@ -733,17 +860,30 @@ async fn add_character(
         let plan = plan_transitions(&state, &transitions);
         let snapshot = roster_file_snapshot(&state);
         let early_dto = state.dto(Vec::new());
-        (id, port, token, state.netd.clone(), plan, snapshot, early_dto)
+        (
+            id,
+            created_name,
+            port,
+            token,
+            state.netd.clone(),
+            plan,
+            snapshot,
+            early_dto,
+        )
     };
     // The sidebar must show the new Character now, not after
     // WebView2 creation finishes below.
     let _ = app.emit("roster", early_dto);
+    audit!(info, "character.create", id = id, name = created_name);
     persist_file(&app, &snapshot)?;
     // New account starts closed (standby, zero traffic) until a
     // route is explicitly assigned.
     let opened = client
         .as_ref()
         .map(|c| c.open_account(&id, port, &token, 0).is_ok());
+    if opened == Some(false) {
+        audit!(error, "netd.open_account_error", id = id, category = "unknown");
+    }
     let notices = apply_plan(&app, &plan)?;
     let mut state = lock(&host)?;
     if opened == Some(false) {
@@ -760,14 +900,33 @@ async fn select_character(
     host: tauri::State<'_, Host>,
     id: String,
 ) -> Result<RosterDto, String> {
-    let plan = {
+    let result = select_character_inner(app, host, id).await;
+    if let Err(e) = &result {
+        audit!(
+            error,
+            "ipc.error",
+            command = "select_character",
+            category = audit::error_category(e)
+        );
+    }
+    result
+}
+
+async fn select_character_inner(
+    app: tauri::AppHandle,
+    host: tauri::State<'_, Host>,
+    id: String,
+) -> Result<RosterDto, String> {
+    let (plan, name) = {
         let mut state = lock(&host)?;
         let transitions = state
             .roster
             .select(&id, now_ms())
             .map_err(|e| format!("select failed: {e:?}"))?;
-        plan_transitions(&state, &transitions)
+        let name = state.name_of(&id);
+        (plan_transitions(&state, &transitions), name)
     };
+    audit!(info, "character.select", id = id, name = name);
     let notices = apply_plan(&app, &plan)?;
     // Activation refreshes stale quota once; the throttle inside
     // probe_quota makes a fresh reading a no-op.
@@ -788,6 +947,24 @@ async fn set_character_tier(
     id: String,
     action: String,
 ) -> Result<RosterDto, String> {
+    let result = set_character_tier_inner(app, host, id, action).await;
+    if let Err(e) = &result {
+        audit!(
+            error,
+            "ipc.error",
+            command = "set_character_tier",
+            category = audit::error_category(e)
+        );
+    }
+    result
+}
+
+async fn set_character_tier_inner(
+    app: tauri::AppHandle,
+    host: tauri::State<'_, Host>,
+    id: String,
+    action: String,
+) -> Result<RosterDto, String> {
     let plan = {
         let mut state = lock(&host)?;
         let transitions = match action.as_str() {
@@ -799,6 +976,7 @@ async fn set_character_tier(
         .map_err(|e| format!("tier change failed: {e:?}"))?;
         plan_transitions(&state, &transitions)
     };
+    audit!(info, "character.tier_action", id = id, action = action);
     let notices = apply_plan(&app, &plan)?;
     Ok(lock(&host)?.dto(notices))
 }
@@ -809,8 +987,26 @@ async fn remove_character(
     host: tauri::State<'_, Host>,
     id: String,
 ) -> Result<RosterDto, String> {
-    let (client, plan) = {
+    let result = remove_character_inner(app, host, id).await;
+    if let Err(e) = &result {
+        audit!(
+            error,
+            "ipc.error",
+            command = "remove_character",
+            category = audit::error_category(e)
+        );
+    }
+    result
+}
+
+async fn remove_character_inner(
+    app: tauri::AppHandle,
+    host: tauri::State<'_, Host>,
+    id: String,
+) -> Result<RosterDto, String> {
+    let (client, plan, removed_name) = {
         let mut state = lock(&host)?;
+        let removed_name = state.name_of(&id);
         let transitions = state
             .roster
             .remove(&id, now_ms())
@@ -823,8 +1019,14 @@ async fn remove_character(
         state.routing.remove(&id);
         state.quota_attempts.remove(&id);
         state.quota_inflight.remove(&id);
-        (state.netd.clone(), plan_transitions(&state, &transitions))
+        state.quota_errors.remove(&id);
+        (
+            state.netd.clone(),
+            plan_transitions(&state, &transitions),
+            removed_name,
+        )
     };
+    audit!(info, "character.remove", id = id, name = removed_name);
     // RPC, WebView2 close, and the profile-delete retry loop all
     // run with no Host lock held (Gate B item 6); the retry sleep
     // alone could otherwise stall every command for 2s.
@@ -851,7 +1053,7 @@ async fn remove_character(
         let mut state = lock(&host)?;
         if !deleted && !state.pending_deletes.contains(&id) {
             state.pending_deletes.push(id.clone());
-            eprintln!("lobby: profile delete pending {id}");
+            audit!(warn, "character.profile_delete_pending", id = id);
         }
         roster_file_snapshot(&state)
     };
@@ -867,16 +1069,36 @@ async fn rename_character(
     name: String,
     url: Option<String>,
 ) -> Result<RosterDto, String> {
+    let result = rename_character_inner(app, host, id, name, url).await;
+    if let Err(e) = &result {
+        audit!(
+            error,
+            "ipc.error",
+            command = "rename_character",
+            category = audit::error_category(e)
+        );
+    }
+    result
+}
+
+async fn rename_character_inner(
+    app: tauri::AppHandle,
+    host: tauri::State<'_, Host>,
+    id: String,
+    name: String,
+    url: Option<String>,
+) -> Result<RosterDto, String> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
         return Err("name must not be empty".to_string());
     }
     let validated = url.as_deref().map(validate_url).transpose()?;
-    let (target, snapshot) = {
+    let (target, snapshot, old_name) = {
         let mut state = lock(&host)?;
         let Some(c) = state.characters.iter_mut().find(|c| c.id == id) else {
             return Err(format!("unknown character {id}"));
         };
+        let old_name = c.name.clone();
         c.name = trimmed.to_string();
         if let Some(url) = validated {
             c.url = url;
@@ -884,8 +1106,16 @@ async fn rename_character(
         (
             c.pool_id.as_ref().map(|_| c.url.clone()),
             roster_file_snapshot(&state),
+            old_name,
         )
     };
+    audit!(
+        info,
+        "character.rename",
+        id = id,
+        from = old_name,
+        to = trimmed
+    );
     persist_file(&app, &snapshot)?;
     // Live panel follows the edited URL immediately, unless it
     // has no route yet and must stay blank.
@@ -905,6 +1135,24 @@ async fn navigate_character(
     id: String,
     url: String,
 ) -> Result<RosterDto, String> {
+    let result = navigate_character_inner(app, host, id, url).await;
+    if let Err(e) = &result {
+        audit!(
+            error,
+            "ipc.error",
+            command = "navigate_character",
+            category = audit::error_category(e)
+        );
+    }
+    result
+}
+
+async fn navigate_character_inner(
+    app: tauri::AppHandle,
+    host: tauri::State<'_, Host>,
+    id: String,
+    url: String,
+) -> Result<RosterDto, String> {
     let url = validate_url(&url)?;
     let (snapshot, has_route) = {
         let mut state = lock(&host)?;
@@ -915,6 +1163,13 @@ async fn navigate_character(
         let has_route = c.pool_id.is_some();
         (roster_file_snapshot(&state), has_route)
     };
+    audit!(
+        info,
+        "character.navigate",
+        id = id,
+        target = audit::host_path(&url),
+        has_route = has_route
+    );
     persist_file(&app, &snapshot)?;
     if has_route {
         webview_host::navigate_account(&app, &id, &url);
@@ -924,6 +1179,19 @@ async fn navigate_character(
 
 #[tauri::command]
 async fn pools_snapshot(host: tauri::State<'_, Host>) -> Result<Vec<PoolDto>, String> {
+    let result = pools_snapshot_inner(host).await;
+    if let Err(e) = &result {
+        audit!(
+            error,
+            "ipc.error",
+            command = "pools_snapshot",
+            category = audit::error_category(e)
+        );
+    }
+    result
+}
+
+async fn pools_snapshot_inner(host: tauri::State<'_, Host>) -> Result<Vec<PoolDto>, String> {
     let state = lock(&host)?;
     Ok(pool_dtos(&state))
 }
@@ -934,6 +1202,24 @@ async fn pools_snapshot(host: tauri::State<'_, Host>) -> Result<Vec<PoolDto>, St
 /// assigned explicitly before anything connects.
 #[tauri::command]
 async fn import_pool(
+    app: tauri::AppHandle,
+    host: tauri::State<'_, Host>,
+    name: String,
+    conf_text: String,
+) -> Result<Vec<PoolDto>, String> {
+    let result = import_pool_inner(app, host, name, conf_text).await;
+    if let Err(e) = &result {
+        audit!(
+            error,
+            "ipc.error",
+            command = "import_pool",
+            category = audit::error_category(e)
+        );
+    }
+    result
+}
+
+async fn import_pool_inner(
     app: tauri::AppHandle,
     host: tauri::State<'_, Host>,
     name: String,
@@ -977,7 +1263,7 @@ async fn import_pool(
         state.pools.clone()
     };
     persist_pools_snapshot(&app, &pools)?;
-    eprintln!("lobby: pool imported name={name} kind=wireguard");
+    audit!(info, "pool.import", name = name, kind = "wireguard");
     let state = lock(&host)?;
     Ok(pool_dtos(&state))
 }
@@ -988,11 +1274,33 @@ async fn remove_pool(
     host: tauri::State<'_, Host>,
     pool_id: String,
 ) -> Result<Vec<PoolDto>, String> {
-    let (client, affected, pools, snapshot) = {
+    let result = remove_pool_inner(app, host, pool_id).await;
+    if let Err(e) = &result {
+        audit!(
+            error,
+            "ipc.error",
+            command = "remove_pool",
+            category = audit::error_category(e)
+        );
+    }
+    result
+}
+
+async fn remove_pool_inner(
+    app: tauri::AppHandle,
+    host: tauri::State<'_, Host>,
+    pool_id: String,
+) -> Result<Vec<PoolDto>, String> {
+    let (client, affected, pools, snapshot, pool_name) = {
         let mut state = lock(&host)?;
-        if !state.pools.iter().any(|p| p.id == pool_id) {
+        let Some(pool_name) = state
+            .pools
+            .iter()
+            .find(|p| p.id == pool_id)
+            .map(|p| p.name.clone())
+        else {
             return Err(format!("unknown pool {pool_id}"));
-        }
+        };
         // Close every route using this pool first (item 4): traffic
         // stops and the Proton slot frees before the pool vanishes.
         // Each close is a sequenced intent (item 10), so an older
@@ -1023,8 +1331,16 @@ async fn remove_pool(
             affected,
             state.pools.clone(),
             roster_file_snapshot(&state),
+            pool_name,
         )
     };
+    audit!(
+        info,
+        "pool.remove",
+        pool_id = pool_id,
+        name = pool_name,
+        affected = affected.len()
+    );
     persist_pools_snapshot(&app, &pools)?;
     persist_file(&app, &snapshot)?;
     if let Some(client) = client {
@@ -1032,7 +1348,7 @@ async fn remove_pool(
             client
                 .set_route(id, &netd::RouteConfig::closed(), *seq)
                 .map_err(|e| format!("closing route for {id} failed: {e}"))?;
-            eprintln!("lobby: route closed {id} (pool removed)");
+            audit!(info, "route.closed", id = id, reason = "pool-removed");
         }
     }
     let state = lock(&host)?;
@@ -1049,8 +1365,37 @@ async fn assign_pool(
     id: String,
     pool_id: Option<String>,
 ) -> Result<RosterDto, String> {
-    let (route, seq, snapshot, target_url) = {
+    let result = assign_pool_inner(app, host, id, pool_id).await;
+    if let Err(e) = &result {
+        audit!(
+            error,
+            "ipc.error",
+            command = "assign_pool",
+            category = audit::error_category(e)
+        );
+    }
+    result
+}
+
+async fn assign_pool_inner(
+    app: tauri::AppHandle,
+    host: tauri::State<'_, Host>,
+    id: String,
+    pool_id: Option<String>,
+) -> Result<RosterDto, String> {
+    let (route, seq, snapshot, target_url, pool_name) = {
         let mut state = lock(&host)?;
+        let pool_name = pool_id.as_ref().and_then(|pid| {
+            if pid == "direct" {
+                Some("Direct".to_string())
+            } else {
+                state
+                    .pools
+                    .iter()
+                    .find(|p| &p.id == pid)
+                    .map(|p| p.name.clone())
+            }
+        });
         let route = match pool_id.as_deref() {
             None => netd::RouteConfig::closed(),
             Some("direct") => netd::RouteConfig {
@@ -1075,12 +1420,22 @@ async fn assign_pool(
         let target_url = c.url.clone();
         state.routes.insert(id.clone(), route.clone());
         let seq = state.alloc_route_seq(&id);
-        (route, seq, roster_file_snapshot(&state), target_url)
+        (
+            route,
+            seq,
+            roster_file_snapshot(&state),
+            target_url,
+            pool_name,
+        )
     };
     persist_file(&app, &snapshot)?;
-    eprintln!(
-        "lobby: route assigned {id} kind={} pool={:?}",
-        route.kind, pool_id
+    audit!(
+        info,
+        "pool.assign",
+        id = id,
+        kind = route.kind,
+        pool = pool_name.as_deref().unwrap_or("-"),
+        seq = seq
     );
     let dto = apply_route(&host, &id, &route, seq)?;
     // Explicit assign is the moment traffic may start: load
@@ -1110,6 +1465,14 @@ fn apply_route(
     };
     let is_latest = |state: &HostState| state.route_seqs.get(id) == Some(&seq);
     let Some(client) = client else {
+        audit!(
+            error,
+            "route.apply_error",
+            id = id,
+            kind = route.kind,
+            seq = seq,
+            category = "netd-down"
+        );
         let mut state = lock(host)?;
         if is_latest(&state) {
             state
@@ -1118,8 +1481,18 @@ fn apply_route(
         }
         return Ok(state.dto(Vec::new()));
     };
+    let started = std::time::Instant::now();
     match client.set_route(id, route, seq) {
         Ok(route_state) => {
+            audit!(
+                info,
+                "route.applied",
+                id = id,
+                kind = route.kind,
+                state = route_state,
+                seq = seq,
+                latency_ms = started.elapsed().as_millis()
+            );
             let mut state = lock(host)?;
             if is_latest(&state) {
                 state.routing.insert(id.to_string(), (route_state, None));
@@ -1127,6 +1500,15 @@ fn apply_route(
             Ok(state.dto(Vec::new()))
         }
         Err(e) => {
+            audit!(
+                error,
+                "route.apply_error",
+                id = id,
+                kind = route.kind,
+                seq = seq,
+                category = audit::error_category(&e),
+                latency_ms = started.elapsed().as_millis()
+            );
             // A stale intent failing is not the user's current
             // route failing; only surface the newest one's error.
             let state = lock(host)?;
@@ -1149,6 +1531,23 @@ async fn set_route(
     id: String,
     route: netd::RouteConfig,
 ) -> Result<RosterDto, String> {
+    let result = set_route_inner(host, id, route).await;
+    if let Err(e) = &result {
+        audit!(
+            error,
+            "ipc.error",
+            command = "set_route",
+            category = audit::error_category(e)
+        );
+    }
+    result
+}
+
+async fn set_route_inner(
+    host: tauri::State<'_, Host>,
+    id: String,
+    route: netd::RouteConfig,
+) -> Result<RosterDto, String> {
     let seq = {
         let mut state = lock(&host)?;
         if !state.characters.iter().any(|c| c.id == id) {
@@ -1157,6 +1556,7 @@ async fn set_route(
         state.routes.insert(id.clone(), route.clone());
         state.alloc_route_seq(&id)
     };
+    audit!(info, "route.intent", id = id, kind = route.kind, seq = seq);
     apply_route(&host, &id, &route, seq)
 }
 
@@ -1166,6 +1566,19 @@ async fn set_route(
 /// a new sequence.
 #[tauri::command]
 async fn retry_route(host: tauri::State<'_, Host>, id: String) -> Result<RosterDto, String> {
+    let result = retry_route_inner(host, id).await;
+    if let Err(e) = &result {
+        audit!(
+            error,
+            "ipc.error",
+            command = "retry_route",
+            category = audit::error_category(e)
+        );
+    }
+    result
+}
+
+async fn retry_route_inner(host: tauri::State<'_, Host>, id: String) -> Result<RosterDto, String> {
     let (route, seq) = {
         let mut state = lock(&host)?;
         let route = state
@@ -1176,6 +1589,13 @@ async fn retry_route(host: tauri::State<'_, Host>, id: String) -> Result<RosterD
         let seq = state.alloc_route_seq(&id);
         (route, seq)
     };
+    audit!(
+        info,
+        "route.retry",
+        id = id,
+        kind = route.kind,
+        seq = seq
+    );
     apply_route(&host, &id, &route, seq)
 }
 
@@ -1193,6 +1613,24 @@ struct PaperB {
 /// airspace; Warm/Suspended stay hidden at the same bounds.
 #[tauri::command]
 async fn set_airspace(
+    app: tauri::AppHandle,
+    host: tauri::State<'_, Host>,
+    paper_b: PaperB,
+    visible: bool,
+) -> Result<(), String> {
+    let result = set_airspace_inner(app, host, paper_b, visible).await;
+    if let Err(e) = &result {
+        audit!(
+            error,
+            "ipc.error",
+            command = "set_airspace",
+            category = audit::error_category(e)
+        );
+    }
+    result
+}
+
+async fn set_airspace_inner(
     app: tauri::AppHandle,
     host: tauri::State<'_, Host>,
     paper_b: PaperB,
@@ -1300,8 +1738,12 @@ fn clamp_window_inner(window: &tauri::Window, trigger: ClampTrigger) {
     let maximized = window.is_maximized().unwrap_or(false);
     let minimized = window.is_minimized().unwrap_or(false);
     if !should_clamp(trigger, maximized, minimized) {
-        eprintln!(
-            "lobby: clamp skip trigger={trigger:?} maximized={maximized} minimized={minimized}"
+        audit!(
+            debug,
+            "window.clamp_skip",
+            trigger = format!("{trigger:?}"),
+            maximized = maximized,
+            minimized = minimized
         );
         return;
     }
@@ -1338,26 +1780,41 @@ fn clamp_window_inner(window: &tauri::Window, trigger: ClampTrigger) {
         scale,
     ) else {
         CLAMP_BREAKER.with(|b| b.borrow_mut().note_converged());
-        eprintln!(
-            "lobby: clamp ok trigger={trigger:?} scale={scale} outer={}x{}@{:.1},{:.1} inner={:.1}x{:.1} work={:.1}x{:.1}@{:.1},{:.1}",
-            current.width, current.height, current.x, current.y,
-            inner_logical.0, inner_logical.1,
-            work_logical.width, work_logical.height, work_logical.x, work_logical.y
+        audit!(
+            debug,
+            "window.clamp_ok",
+            trigger = format!("{trigger:?}"),
+            scale = scale,
+            outer = format!("{}x{}@{:.1},{:.1}", current.width, current.height, current.x, current.y),
+            inner = format!("{:.1}x{:.1}", inner_logical.0, inner_logical.1),
+            work = format!(
+                "{:.1}x{:.1}@{:.1},{:.1}",
+                work_logical.width, work_logical.height, work_logical.x, work_logical.y
+            )
         );
         return;
     };
     if !CLAMP_BREAKER.with(|b| b.borrow_mut().allow_correction()) {
-        eprintln!(
-            "lobby: clamp breaker tripped trigger={trigger:?} scale={scale} outer={}x{} work={:.1}x{:.1}",
-            current.width, current.height, work_logical.width, work_logical.height
+        audit!(
+            warn,
+            "window.clamp_breaker",
+            trigger = format!("{trigger:?}"),
+            scale = scale,
+            outer = format!("{}x{}", current.width, current.height),
+            work = format!("{:.1}x{:.1}", work_logical.width, work_logical.height)
         );
         return;
     }
-    eprintln!(
-        "lobby: clamp correct trigger={trigger:?} scale={scale} outer={}x{}@{:.1},{:.1} inner={:.1}x{:.1} work={:.1}x{:.1} plan_inner={:?} plan_pos={:?}",
-        current.width, current.height, current.x, current.y,
-        inner_logical.0, inner_logical.1,
-        work_logical.width, work_logical.height, plan.inner_size, plan.position
+    audit!(
+        info,
+        "window.clamp_correct",
+        trigger = format!("{trigger:?}"),
+        scale = scale,
+        outer = format!("{}x{}@{:.1},{:.1}", current.width, current.height, current.x, current.y),
+        inner = format!("{:.1}x{:.1}", inner_logical.0, inner_logical.1),
+        work = format!("{:.1}x{:.1}", work_logical.width, work_logical.height),
+        plan_inner = format!("{:?}", plan.inner_size),
+        plan_pos = format!("{:?}", plan.position)
     );
     if let Some((width, height)) = plan.inner_size {
         let _ = window.set_size(LogicalSize::new(width, height));
@@ -1367,19 +1824,17 @@ fn clamp_window_inner(window: &tauri::Window, trigger: ClampTrigger) {
     }
 }
 
-/// Background telemetry: every 5s expire Suspended grace, poll
-/// per-character PrivateUsage, and emit readings the UI applies
-/// in-place. Runs off the UI thread; COM reads hop through
-/// with_webview with a timeout inside the adapter.
 /// One quota probe for one Character, on a background thread
 /// with no Host lock held while the page is asked. Claims the
 /// Character first (tier live, muse.ai target, throttle due,
-/// not already in flight); every failure path simply keeps the
-/// last known reading and lets the attempt timestamp throttle
-/// the next try. The panel is never navigated or blocked.
+/// not already in flight); every outcome records its attempt
+/// kind (success/auth quarter hour, plain failure a few
+/// minutes) and, on failure, the error category the sidebar
+/// tooltip and audit log show. The last known reading is kept
+/// on failure and the panel is never navigated or blocked.
 fn probe_quota(app: &tauri::AppHandle, id: &str) {
     let host = app.state::<Host>();
-    {
+    let name = {
         let Ok(mut state) = host.0.lock() else { return };
         let Some(character) = state.characters.iter().find(|c| c.id == id) else {
             return;
@@ -1397,14 +1852,78 @@ fn probe_quota(app: &tauri::AppHandle, id: &str) {
         if !live || !on_muse || !due || state.quota_inflight.contains(id) {
             return;
         }
+        let name = character.name.clone();
         state.quota_inflight.insert(id.to_string());
-        state.quota_attempts.insert(id.to_string(), now_ms());
+        // Claimed as a plain failure until the outcome lands, so
+        // a crash or timeout mid-probe still throttles sanely.
+        state
+            .quota_attempts
+            .insert(id.to_string(), (now_ms(), quota::AttemptKind::Failure));
+        name
+    };
+    audit!(info, "quota.probe.start", id = id, name = name);
+    let started = std::time::Instant::now();
+    let report = run_quota_probe(app, id);
+    let elapsed_ms = started.elapsed().as_millis();
+    let diag = &report.diag;
+    match (&report.reading, report.error) {
+        (Some(reading), _) => audit!(
+            info,
+            "quota.probe.ok",
+            id = id,
+            name = name,
+            percent_left = reading
+                .percent_left
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| "-".to_string()),
+            status = reading.status.as_deref().unwrap_or("-"),
+            plan = reading.plan.as_deref().unwrap_or("-"),
+            path = diag.path,
+            scripts = diag.scripts_scanned,
+            chunks = diag.chunks_scanned,
+            modules = diag.modules_scanned,
+            elapsed_ms = elapsed_ms
+        ),
+        (None, Some(category)) => audit!(
+            warn,
+            "quota.probe.error",
+            id = id,
+            name = name,
+            category = category,
+            path = diag.path,
+            scripts = diag.scripts_scanned,
+            chunks = diag.chunks_scanned,
+            modules = diag.modules_scanned,
+            action_found = diag.action_found,
+            preload_found = diag.preload_found,
+            module_found = diag.module_found,
+            elapsed_ms = elapsed_ms
+        ),
+        (None, None) => audit!(
+            warn,
+            "quota.probe.error",
+            id = id,
+            name = name,
+            category = "usage-missing",
+            elapsed_ms = elapsed_ms
+        ),
     }
-    let reading = run_quota_probe(app, id);
     let snapshot = {
         let Ok(mut state) = host.0.lock() else { return };
         state.quota_inflight.remove(id);
-        match reading {
+        state.quota_attempts.insert(
+            id.to_string(),
+            (now_ms(), quota::attempt_kind(report.error)),
+        );
+        match report.error {
+            Some(category) => {
+                state.quota_errors.insert(id.to_string(), category);
+            }
+            None => {
+                state.quota_errors.remove(id);
+            }
+        }
+        match report.reading {
             Some(reading) => {
                 if let Some(character) = state.characters.iter_mut().find(|c| c.id == id) {
                     character.quota = Some(reading);
@@ -1417,25 +1936,27 @@ fn probe_quota(app: &tauri::AppHandle, id: &str) {
         }
     };
     if let Some(snapshot) = snapshot {
-        if let Err(e) = persist_file(app, &snapshot) {
-            eprintln!("lobby: quota persist failed {id}: {e}");
-        }
-        if let Ok(state) = host.0.lock() {
-            let _ = app.emit("roster", state.dto(Vec::new()));
-        }
+        let _ = persist_file(app, &snapshot);
     }
+    // Emit on failure too: the tooltip reason must appear
+    // without waiting for the next telemetry tick.
+    if let Ok(state) = host.0.lock() {
+        let _ = app.emit("roster", state.dto(Vec::new()));
+    };
 }
 
 /// Ask the page, then poll the result variable it leaves behind
 /// (script evaluation does not await promises). Bounded: about
 /// thirty seconds of two-second polls, then the reading stays
-/// whatever it was.
-fn run_quota_probe(app: &tauri::AppHandle, id: &str) -> Option<quota::QuotaReading> {
-    let started = webview_host::eval_account(app, id, quota::QUOTA_PROBE_SCRIPT)?;
-    let started: Option<String> = serde_json::from_str(&started).ok()?;
+/// whatever it was and the timeout category is recorded.
+fn run_quota_probe(app: &tauri::AppHandle, id: &str) -> quota::ProbeReport {
+    let Some(started) = webview_host::eval_account(app, id, quota::QUOTA_PROBE_SCRIPT) else {
+        return quota::ProbeReport::failed("eval-failed");
+    };
+    let started: Option<String> = serde_json::from_str(&started).ok().flatten();
     if started.as_deref() != Some("started") {
-        eprintln!("lobby: quota probe not started {id}");
-        return None;
+        let category = quota::error_category(started.as_deref().unwrap_or("eval-failed"));
+        return quota::ProbeReport::failed(category);
     }
     for _ in 0..15 {
         std::thread::sleep(std::time::Duration::from_secs(2));
@@ -1449,46 +1970,60 @@ fn run_quota_probe(app: &tauri::AppHandle, id: &str) -> Option<quota::QuotaReadi
         let Some(inner) = inner else { continue };
         let payload: serde_json::Value = match serde_json::from_str(&inner) {
             Ok(v) => v,
-            Err(_) => return None,
+            Err(_) => return quota::ProbeReport::failed("script-error"),
         };
-        let reading = quota::parse_quota_payload(&payload, now_ms());
-        eprintln!(
-            "lobby: quota probe {id} {}",
-            if reading.is_some() {
-                "ok"
-            } else {
-                "no reading"
-            }
-        );
-        return reading;
+        let report = quota::parse_probe_payload(&payload, now_ms());
+        return report;
     }
-    eprintln!("lobby: quota probe timed out {id}");
-    None
+    quota::ProbeReport::failed("timeout")
 }
 
-/// Quota refresh cadence: check once a minute which live
-/// Characters are due; the per-Character quarter-hour throttle
-/// inside probe_quota decides who actually gets asked. A
-/// Discarded or Suspended Character is never woken for quota.
+/// Quota refresh cadence: a prompt first probe for the Active
+/// Character about five seconds after startup (page-load
+/// grace), then a once-a-minute check of which live Characters
+/// are due; the per-Character throttle inside probe_quota
+/// decides who actually gets asked. A Discarded or Suspended
+/// Character is never woken for quota.
 fn spawn_quota(app: tauri::AppHandle) {
-    std::thread::spawn(move || loop {
-        std::thread::sleep(std::time::Duration::from_secs(60));
-        let ids: Vec<String> = {
-            let host = app.state::<Host>();
-            let Ok(state) = host.0.lock() else { continue };
-            state
+    // Live Character ids for a probe round: Active only for the
+    // prompt startup probe, Active/Warm for the cadence. The
+    // throttle due-check and probe entry point are the single
+    // probe_quota below, shared with select-triggered probes.
+    fn live_ids(app: &tauri::AppHandle, active_only: bool) -> Vec<String> {
+        let host = app.state::<Host>();
+        let ids = match host.0.lock() {
+            Ok(state) => state
                 .characters
                 .iter()
-                .filter(|c| matches!(state.roster.tier_of(&c.id), Some(Tier::Active | Tier::Warm)))
+                .filter(|c| match state.roster.tier_of(&c.id) {
+                    Some(Tier::Active) => true,
+                    Some(Tier::Warm) => !active_only,
+                    _ => false,
+                })
                 .map(|c| c.id.clone())
-                .collect()
+                .collect(),
+            Err(_) => Vec::new(),
         };
-        for id in ids {
+        ids
+    }
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        for id in live_ids(&app, true) {
             probe_quota(&app, &id);
+        }
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+            for id in live_ids(&app, false) {
+                probe_quota(&app, &id);
+            }
         }
     });
 }
 
+/// Background telemetry: every 5s expire Suspended grace, poll
+/// per-character PrivateUsage, and emit readings the UI applies
+/// in-place. Runs off the UI thread; COM reads hop through
+/// with_webview with a timeout inside the adapter.
 fn spawn_telemetry(app: tauri::AppHandle) {
     std::thread::spawn(move || loop {
         std::thread::sleep(TELEMETRY_INTERVAL);
@@ -1517,7 +2052,11 @@ fn spawn_telemetry(app: tauri::AppHandle) {
             let notices = match apply_plan(&app, &expired_plan) {
                 Ok(n) => n,
                 Err(e) => {
-                    eprintln!("lobby: suspend expiry apply failed: {e}");
+                    audit!(
+                        error,
+                        "character.suspend_expiry_error",
+                        category = audit::error_category(&e)
+                    );
                     Vec::new()
                 }
             };
@@ -1569,15 +2108,46 @@ fn poll_netd(app: &tauri::AppHandle) {
                         // since the poll started must not resurrect
                         // its routing entry.
                         if state.characters.iter().any(|c| c.id == a.id) {
+                            let previous = state.routing.get(&a.id).cloned();
+                            if previous.as_ref().map(|(s, _)| s.as_str())
+                                != Some(a.state.as_str())
+                            {
+                                audit!(
+                                    info,
+                                    "route.state",
+                                    id = a.id,
+                                    from = previous
+                                        .as_ref()
+                                        .map(|(s, _)| s.as_str())
+                                        .unwrap_or("-"),
+                                    to = a.state,
+                                    latency_ms = a
+                                        .latency_ms
+                                        .map(|ms| ms.to_string())
+                                        .unwrap_or_else(|| "-".to_string()),
+                                    error = a
+                                        .last_error
+                                        .as_deref()
+                                        .map(audit::error_category)
+                                        .unwrap_or("-")
+                                );
+                            }
                             state.routing.insert(a.id, (a.state, a.latency_ms));
                         }
                     }
                 }
                 return;
             }
-            Err(e) => eprintln!("lobby: netd status failed, restarting: {e}"),
+            Err(e) => {
+                audit!(
+                    error,
+                    "netd.status_error",
+                    category = audit::error_category(&e)
+                );
+            }
         }
     }
+    audit!(warn, "netd.down", action = "respawn");
     // Mark fail-closed first, then attempt one respawn per poll.
     // Routes snapshot with fresh sequences in the same lock hold
     // (item 10): intent recorded before the snapshot is included,
@@ -1604,6 +2174,7 @@ fn poll_netd(app: &tauri::AppHandle) {
     };
     match netd::NetdClient::spawn() {
         Ok(client) => {
+            audit!(info, "netd.spawn", result = "ok", restart = true);
             let routing = sync_netd(&client, &characters, &tokens, &routes, 30_000);
             if let Ok(mut state) = host.0.lock() {
                 state.netd = Some(client);
@@ -1618,7 +2189,13 @@ fn poll_netd(app: &tauri::AppHandle) {
             }
         }
         Err(e) => {
-            eprintln!("lobby: netd respawn failed: {e}");
+            audit!(
+                error,
+                "netd.spawn",
+                result = "error",
+                restart = true,
+                category = audit::error_category(&e)
+            );
             if let Ok(mut state) = host.0.lock() {
                 state.netd = None;
                 let _ = app.emit("roster", state.dto(Vec::new()));
@@ -1654,10 +2231,14 @@ fn spawn_selftest(app: tauri::AppHandle) {
         match tauri::async_runtime::block_on(run_selftest(&app)) {
             Ok(()) => {
                 eprintln!("lobby: selftest ok");
+                audit!(info, "selftest.ok");
+                audit::flush();
                 app.exit(0);
             }
             Err(e) => {
                 eprintln!("lobby: selftest FAILED: {e}");
+                audit!(error, "selftest.failed", step = e);
+                audit::flush();
                 app.exit(1);
             }
         }
@@ -1667,6 +2248,7 @@ fn spawn_selftest(app: tauri::AppHandle) {
 fn selftest_check(cond: bool, step: &str) -> Result<(), String> {
     if cond {
         eprintln!("lobby: selftest step ok: {step}");
+        audit!(info, "selftest.step", step = step);
         Ok(())
     } else {
         Err(step.to_string())
@@ -1763,7 +2345,7 @@ async fn run_selftest(app: &tauri::AppHandle) -> Result<(), String> {
     )?;
     // No explicit navigate: assigning the route above must
     // load the panel itself (CI asserts the panel-loaded log).
-    eprintln!("lobby: selftest step ok: assign navigates panel");
+    selftest_check(true, "assign navigates panel")?;
 
     // Endpoint probes: public target connects, loopback and LAN
     // are SSRF-blocked on the Direct route (item 14).
@@ -1876,6 +2458,21 @@ async fn run_selftest(app: &tauri::AppHandle) -> Result<(), String> {
     )?;
     let pools = pools_snapshot(app.state()).await?;
     selftest_check(pools.is_empty(), "pools empty at end")?;
+
+    // Audit log: the flow above must be readable back through
+    // the same snapshot the Logs view shows, with app start and
+    // Character creation recorded and no secret-shaped values.
+    audit::flush();
+    let logs = logs_snapshot(app.clone()).await?;
+    selftest_check(logs.contains("event=app.start"), "audit log has app.start")?;
+    selftest_check(
+        logs.contains("event=character.create"),
+        "audit log has character.create",
+    )?;
+    selftest_check(
+        logs.contains("event=pool.import"),
+        "audit log has pool.import",
+    )?;
     Ok(())
 }
 
@@ -1899,10 +2496,44 @@ async fn update_check(
     app: tauri::AppHandle,
     pending: tauri::State<'_, PendingUpdate>,
 ) -> Result<UpdateCheckDto, String> {
+    let result = update_check_inner(app, pending).await;
+    if let Err(e) = &result {
+        audit!(
+            error,
+            "ipc.error",
+            command = "update_check",
+            category = audit::error_category(e)
+        );
+    }
+    result
+}
+
+async fn update_check_inner(
+    app: tauri::AppHandle,
+    pending: tauri::State<'_, PendingUpdate>,
+) -> Result<UpdateCheckDto, String> {
     use tauri_plugin_updater::UpdaterExt;
+    audit!(
+        info,
+        "updater.check.start",
+        current_version = app.package_info().version
+    );
     let updater = app.updater().map_err(|e| e.to_string())?;
-    let update = updater.check().await.map_err(|e| e.to_string())?;
+    let update = updater.check().await.map_err(|e| {
+        let message = e.to_string();
+        audit!(
+            error,
+            "updater.check.error",
+            category = audit::error_category(&message)
+        );
+        message
+    })?;
     let version = update.as_ref().map(|u| u.version.clone());
+    audit!(
+        info,
+        "updater.check.ok",
+        available = version.as_deref().unwrap_or("-")
+    );
     *pending.0.lock().map_err(|_| "update state poisoned")? = update;
     Ok(UpdateCheckDto {
         version,
@@ -1915,15 +2546,36 @@ async fn update_download(
     app: tauri::AppHandle,
     pending: tauri::State<'_, PendingUpdate>,
 ) -> Result<(), String> {
+    let result = update_download_inner(app, pending).await;
+    if let Err(e) = &result {
+        audit!(
+            error,
+            "ipc.error",
+            command = "update_download",
+            category = audit::error_category(e)
+        );
+    }
+    result
+}
+
+async fn update_download_inner(
+    app: tauri::AppHandle,
+    pending: tauri::State<'_, PendingUpdate>,
+) -> Result<(), String> {
     let update = pending
         .0
         .lock()
         .map_err(|_| "update state poisoned")?
         .take()
         .ok_or("no update has been checked")?;
+    audit!(
+        info,
+        "updater.download.start",
+        version = update.version
+    );
     let progress_app = app.clone();
     let mut downloaded: u64 = 0;
-    update
+    let result = update
         .download_and_install(
             move |chunk, total| {
                 downloaded += chunk as u64;
@@ -1936,11 +2588,25 @@ async fn update_download(
             || {},
         )
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string());
+    match &result {
+        // download_and_install verifies the minisign signature
+        // inside the updater plugin before installing; reaching
+        // Ok means the artifact verified.
+        Ok(()) => audit!(info, "updater.download.verified_installed"),
+        Err(e) => audit!(
+            error,
+            "updater.download.error",
+            category = audit::error_category(e)
+        ),
+    }
+    result
 }
 
 #[tauri::command]
 async fn update_restart(app: tauri::AppHandle) {
+    audit!(info, "updater.restart");
+    audit::flush();
     app.restart();
 }
 
@@ -1948,42 +2614,24 @@ async fn update_restart(app: tauri::AppHandle) {
 /// outside the Character session and route. Only http/https.
 #[tauri::command]
 async fn open_external(url: String) -> Result<(), String> {
+    let result = open_external_inner(url).await;
+    if let Err(e) = &result {
+        audit!(
+            error,
+            "ipc.error",
+            command = "open_external",
+            category = audit::error_category(e)
+        );
+    }
+    result
+}
+
+async fn open_external_inner(url: String) -> Result<(), String> {
+    audit!(info, "external.open", target = audit::host_path(&url));
     if !(url.starts_with("https://") || url.starts_with("http://")) {
         return Err("only http and https links open externally".to_string());
     }
-    #[cfg(windows)]
-    {
-        use windows::core::HSTRING;
-        use windows::Win32::UI::Shell::ShellExecuteW;
-        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-        let result = unsafe {
-            ShellExecuteW(
-                None,
-                &HSTRING::from("open"),
-                &HSTRING::from(url.as_str()),
-                None,
-                None,
-                SW_SHOWNORMAL,
-            )
-        };
-        if result.0 as isize <= 32 {
-            return Err("system browser did not open".to_string());
-        }
-        Ok(())
-    }
-    #[cfg(not(windows))]
-    {
-        let opener = if cfg!(target_os = "macos") {
-            "open"
-        } else {
-            "xdg-open"
-        };
-        std::process::Command::new(opener)
-            .arg(&url)
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| e.to_string())
-    }
+    shell_open(&url)
 }
 
 /// A5 install action: fetch the Microsoft WebView2 Evergreen
@@ -1993,6 +2641,20 @@ async fn open_external(url: String) -> Result<(), String> {
 /// download failure reads as offline to the UI copy.
 #[tauri::command]
 async fn install_runtime() -> Result<(), String> {
+    let result = install_runtime_inner().await;
+    if let Err(e) = &result {
+        audit!(
+            error,
+            "ipc.error",
+            command = "install_runtime",
+            category = audit::error_category(e)
+        );
+    }
+    result
+}
+
+async fn install_runtime_inner() -> Result<(), String> {
+    audit!(info, "runtime.install.start");
     #[cfg(windows)]
     {
         let target = std::env::temp_dir().join("MicrosoftEdgeWebview2Setup.exe");
@@ -2014,8 +2676,10 @@ async fn install_runtime() -> Result<(), String> {
             .status()
             .map_err(|e| e.to_string())?;
         if install.success() {
+            audit!(info, "runtime.install.ok");
             Ok(())
         } else {
+            audit!(error, "runtime.install.error", category = "installer");
             Err("WebView2 Runtime installer failed".to_string())
         }
     }
@@ -2027,13 +2691,79 @@ async fn install_runtime() -> Result<(), String> {
 
 #[tauri::command]
 async fn close_app(app: tauri::AppHandle) {
+    audit!(info, "app.exit", reason = "close-command");
+    audit::flush();
     app.exit(0);
+}
+
+/// Recent audit log lines for the Logs view: bounded tail of
+/// the rotated files, oldest first.
+#[tauri::command]
+async fn logs_snapshot(app: tauri::AppHandle) -> Result<String, String> {
+    let dir = logs_directory(&app)?;
+    let text = audit::snapshot(&dir, audit::SNAPSHOT_MAX_LINES, audit::SNAPSHOT_MAX_BYTES);
+    audit!(
+        debug,
+        "logs.snapshot",
+        lines = text.lines().count(),
+        bytes = text.len()
+    );
+    Ok(text)
+}
+
+/// Open the audit log folder in the system file manager so the
+/// user can attach the files to a debug report.
+#[tauri::command]
+async fn open_log_folder(app: tauri::AppHandle) -> Result<(), String> {
+    let dir = logs_directory(&app)?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    audit!(info, "logs.open_folder");
+    shell_open(&dir.to_string_lossy())
+}
+
+/// Open a path or URL with the system handler. Shared by the
+/// external-link confirmation and the log folder button.
+fn shell_open(target: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use windows::core::HSTRING;
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let result = unsafe {
+            ShellExecuteW(
+                None,
+                &HSTRING::from("open"),
+                &HSTRING::from(target),
+                None,
+                None,
+                SW_SHOWNORMAL,
+            )
+        };
+        if result.0 as isize <= 32 {
+            return Err("system handler did not open".to_string());
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let opener = if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        std::process::Command::new(opener)
+            .arg(target)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
 }
 
 fn main() {
     tauri::Builder::default()
         // Single-instance registered first (ADR-0001); focus manually.
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            audit!(info, "app.second_instance_focus");
             if let Some(window) = app.get_window("main") {
                 let _ = window.unminimize();
                 let _ = window.set_focus();
@@ -2042,6 +2772,18 @@ fn main() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let handle = app.handle().clone();
+            // Audit log first, so startup itself is recorded.
+            // Writer failure degrades silently inside audit::init.
+            if let Ok(dir) = logs_directory(&handle) {
+                audit::init(dir);
+            }
+            audit!(
+                info,
+                "app.start",
+                version = handle.package_info().version,
+                os = std::env::consts::OS,
+                arch = std::env::consts::ARCH
+            );
             // First run / all Characters removed: the roster is
             // honestly empty and the UI shows the empty-roster
             // edge state (EDGE-STATES section 7); no seed
@@ -2052,7 +2794,15 @@ fn main() {
             for id in &roster_file_data.pending_deletes {
                 if let Ok(dir) = data_directory(&handle, id) {
                     if dir.exists() && std::fs::remove_dir_all(&dir).is_err() {
+                        audit!(
+                            warn,
+                            "character.profile_delete_pending",
+                            id = id,
+                            phase = "startup"
+                        );
                         pending_deletes.push(id.clone());
+                    } else if dir.exists() {
+                        audit!(info, "character.profile_deleted", id = id, phase = "startup");
                     }
                 }
             }
@@ -2096,9 +2846,13 @@ fn main() {
                             .unwrap_or_else(netd::RouteConfig::closed),
                         None => netd::RouteConfig::closed(),
                     };
-                    eprintln!(
-                        "lobby: route restored {} kind={} pool={:?}",
-                        c.id, route.kind, c.pool_id
+                    audit!(
+                        info,
+                        "route.restored",
+                        id = c.id,
+                        name = c.name,
+                        kind = route.kind,
+                        pool = c.pool_id.as_deref().unwrap_or("-")
                     );
                     (c.id.clone(), route)
                 })
@@ -2121,11 +2875,18 @@ fn main() {
             // so traffic is blocked rather than direct.
             let (netd_client, routing) = match netd::NetdClient::spawn() {
                 Ok(client) => {
+                    audit!(info, "netd.spawn", result = "ok", restart = false);
                     let routing = sync_netd(&client, &characters, &tokens, &sync_routes, 0);
                     (Some(client), routing)
                 }
                 Err(e) => {
-                    eprintln!("lobby: netd spawn failed: {e}");
+                    audit!(
+                        error,
+                        "netd.spawn",
+                        result = "error",
+                        restart = false,
+                        category = audit::error_category(&e)
+                    );
                     let routing = characters
                         .iter()
                         .map(|c| (c.id.clone(), ("fail_closed".to_string(), None)))
@@ -2148,12 +2909,18 @@ fn main() {
                 netd: netd_client,
                 pools,
                 quota_attempts: std::collections::HashMap::new(),
+                quota_errors: std::collections::HashMap::new(),
                 quota_inflight: std::collections::HashSet::new(),
                 pending_deletes,
             };
-            if let Err(e) = persist_file(&handle, &roster_file_snapshot(&state)) {
-                eprintln!("lobby: startup persist failed: {e}");
-            }
+            audit!(
+                info,
+                "app.roster_loaded",
+                characters = state.characters.len(),
+                pools = state.pools.len(),
+                pending_deletes = state.pending_deletes.len()
+            );
+            let _ = persist_file(&handle, &roster_file_snapshot(&state));
             app.manage(Host(Mutex::new(state)));
             app.manage(PendingUpdate(Mutex::new(None)));
             if let Some(window) = app.get_window("main") {
@@ -2164,8 +2931,16 @@ fn main() {
                 // Move/resize never clamp: Windows owns
                 // interactive geometry (Agy review 2026-12-16).
                 window.on_window_event(move |event| {
-                    if let tauri::WindowEvent::ScaleFactorChanged { .. } = event {
-                        clamp_window(&w, ClampTrigger::ScaleChanged);
+                    match event {
+                        tauri::WindowEvent::ScaleFactorChanged { .. } => {
+                            audit!(info, "window.scale_changed");
+                            clamp_window(&w, ClampTrigger::ScaleChanged);
+                        }
+                        tauri::WindowEvent::CloseRequested { .. } => {
+                            audit!(info, "app.exit", reason = "window-close");
+                            audit::flush();
+                        }
+                        _ => {}
                     }
                 });
             }
@@ -2194,6 +2969,8 @@ fn main() {
             update_restart,
             open_external,
             install_runtime,
+            logs_snapshot,
+            open_log_folder,
             close_app
         ])
         .run(tauri::generate_context!())

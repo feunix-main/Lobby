@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { UpdateRow } from "./edge";
 import type { UpdateState } from "./update";
 
@@ -220,17 +221,137 @@ export function PoolsView({
   );
 }
 
-/** Logs is honest about what exists (Gate D): the host records
- * nothing for this surface yet, so no lines are invented. */
+/** Logs: the host audit log, read back through logs_snapshot.
+ * Recent lines in mono, selectable and scrollable, with copy
+ * and open-folder actions so a debug report is two clicks.
+ * Refreshes every time the view opens; an empty log says so
+ * plainly instead of inventing lines. Feedback is inline,
+ * never a floating notification. */
 export function LogsView() {
+  const [text, setText] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+  const scrollRef = useRef<HTMLPreElement>(null);
+
+  const load = useCallback(async () => {
+    if (!("__TAURI_INTERNALS__" in window)) {
+      // Browser preview has no host log; show the honest empty
+      // state instead of an error or invented lines.
+      setText("");
+      return;
+    }
+    try {
+      const snapshot = await invoke<string>("logs_snapshot");
+      setText(snapshot);
+      setError(null);
+    } catch {
+      setText(null);
+      setError("Logs could not be read from the host.");
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (el && text !== null) el.scrollTop = el.scrollHeight;
+  }, [text]);
+
+  const copyLogs = async () => {
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+    } catch {
+      // Clipboard permission denied: select the text so a manual
+      // copy still works, and say so inline.
+      const el = scrollRef.current;
+      if (el) {
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        const selection = window.getSelection();
+        selection?.removeAllRanges();
+        selection?.addRange(range);
+      }
+      setCopied(false);
+      setError("Copy was blocked; the log text is selected for manual copy.");
+      return;
+    }
+    window.setTimeout(() => setCopied(false), 2500);
+  };
+
+  const openFolder = async () => {
+    try {
+      await invoke("open_log_folder");
+    } catch {
+      setError("The log folder could not be opened.");
+    }
+  };
+
+  const lineCount = text ? text.split("\n").filter(Boolean).length : 0;
   return (
     <section aria-label="Logs">
       <h1 className="heading-shadow text-[15px] font-semibold tracking-[-0.014em]">
         Logs
       </h1>
       <p className="pt-1 text-ink3">
-        Logs are not implemented yet. Nothing is recorded here.
+        Lobby records its own actions here for debugging: starts, routes, quota
+        checks, updates, and errors. Passwords, keys, cookies, and page content
+        are never recorded.
       </p>
+      <div className="flex flex-wrap items-center gap-2 pt-4">
+        <button
+          type="button"
+          className="chrome-button pressable px-3 py-2 text-ink1"
+          disabled={!text}
+          onClick={() => void copyLogs()}
+        >
+          Copy logs
+        </button>
+        <button
+          type="button"
+          className="chrome-button pressable px-3 py-2 text-ink2"
+          onClick={() => void openFolder()}
+        >
+          Open log folder
+        </button>
+        <button
+          type="button"
+          className="chrome-button pressable px-3 py-2 text-ink2"
+          onClick={() => void load()}
+        >
+          Refresh
+        </button>
+        {copied ? <span className="text-ink2">Copied.</span> : null}
+        {text ? (
+          <span className="text-ink4">
+            Last {lineCount} {lineCount === 1 ? "line" : "lines"}
+          </span>
+        ) : null}
+      </div>
+      {error ? (
+        <p role="alert" className="pt-2 text-crimson">
+          {error}
+        </p>
+      ) : null}
+      {text === null && !error ? (
+        <p className="pt-3 text-ink3">Reading logs…</p>
+      ) : text === "" ? (
+        <p className="pt-3 text-ink3">
+          No log lines yet. Actions Lobby takes from now on will appear here.
+        </p>
+      ) : text ? (
+        <pre
+          ref={scrollRef}
+          className="chrome-log scroll-paper mt-3 max-h-[52vh] select-text overflow-auto whitespace-pre-wrap break-all p-3 font-mono text-[11px] leading-relaxed text-ink2"
+          role="log"
+          aria-label="Audit log lines"
+        >
+          {text}
+        </pre>
+      ) : null}
     </section>
   );
 }

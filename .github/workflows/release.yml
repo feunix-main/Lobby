@@ -104,7 +104,7 @@ jobs:
           $version = $conf.version
           $tag = "v$version"
           $exe = "target/release/bundle/nsis/Lobby_${version}_x64-setup.exe"
-          $notes = "Lobby $version. Page B geometry with Page A notification/status bands, honest Settings/Vault/Logs surfaces, strict CSP, and signed auto update. Install this build once manually; later updates arrive inside Lobby."
+          $notes = "Lobby $version. Sidebar quota reads through the account page preload and subscription paths with honest retry timing, and a complete redacted audit log lives in the Logs view (Copy logs / Open log folder) for debugging. Signed auto update included."
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
             gh release upload $tag $exe "$exe.sig" latest.json --clobber
