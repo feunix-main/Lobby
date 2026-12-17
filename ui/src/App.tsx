@@ -69,6 +69,9 @@ interface Character {
   quota_reset_at_ms?: number | null;
   quota_plan?: string | null;
   quota_fetched_at_ms?: number | null;
+  /** Plain-English reason the last quota probe could not read
+   * a value; shown in the quota tooltip, cleared on success. */
+  quota_error_label?: string | null;
   last_used: number;
 }
 
@@ -119,6 +122,7 @@ const PREVIEW_SEED: Character[] = [
     ram_bytes: 164 * 1024 * 1024,
     latency_ms: null,
     routing: "standby",
+    quota_error_label: "page answered without usage data",
     last_used: 3,
   },
   {
@@ -181,7 +185,8 @@ function mergeRows(
       existing.quota_status === incoming.quota_status &&
       existing.quota_reset_at_ms === incoming.quota_reset_at_ms &&
       existing.quota_plan === incoming.quota_plan &&
-      existing.quota_fetched_at_ms === incoming.quota_fetched_at_ms
+      existing.quota_fetched_at_ms === incoming.quota_fetched_at_ms &&
+      existing.quota_error_label === incoming.quota_error_label
     ) {
       return existing;
     }
@@ -335,6 +340,13 @@ function quotaTitle(character: Character): string | undefined {
   if (character.quota_fetched_at_ms) {
     parts.push(
       `Read ${new Date(character.quota_fetched_at_ms).toLocaleString()}`,
+    );
+  }
+  if (character.quota_error_label) {
+    parts.push(
+      character.quota_fetched_at_ms
+        ? `Last check could not read quota · ${character.quota_error_label}`
+        : `Quota could not be read yet · ${character.quota_error_label}`,
     );
   }
   return parts.length > 0 ? parts.join(" · ") : undefined;

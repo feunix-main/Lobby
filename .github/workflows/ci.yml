@@ -110,7 +110,7 @@ jobs:
           grep -q "navigate_character" src-tauri/src/main.rs
           grep -q "character-url" ui/src/App.tsx
           grep -q "pending_deletes" src-tauri/src/main.rs
-          grep -q "route closed" src-tauri/src/main.rs
+          grep -q "route.closed" src-tauri/src/main.rs
           grep -q "atomic_write" src-tauri/src/main.rs
           ! grep -q "about:blank" src-tauri/src/webview_host.rs
           grep -q "parse_wireguard_conf" crates/lobby-core/src/conf.rs
@@ -126,7 +126,7 @@ jobs:
           grep -q "apply_plan" src-tauri/src/main.rs
           ! grep -q "apply_transitions" src-tauri/src/main.rs
           grep -q "descendant_pids" src-tauri/src/webview_host.rs
-          grep -q "telemetry opened" src-tauri/src/webview_host.rs
+          grep -q "telemetry.processes" src-tauri/src/webview_host.rs
           grep -q "CREATE_NO_WINDOW" src-tauri/src/netd.rs
           # Gate C (correct routing): DNS/target errors never latch
           # a healthy tunnel and addresses fall back, setRoute is
@@ -157,7 +157,18 @@ jobs:
           # Gate D (honest UI + security): no fake success stubs,
           # unimplemented surfaces say so plainly, strict CSP.
           grep -q "Vault export and import are not implemented yet" ui/src/chrome.tsx
-          grep -q "Logs are not implemented yet" ui/src/chrome.tsx
+          # Audit log (0.2.3): real Logs view over a redacted,
+          # rotated host log; quota probe keeps every path.
+          grep -q "logs_snapshot" ui/src/chrome.tsx
+          grep -q "Copy logs" ui/src/chrome.tsx
+          grep -q "Open log folder" ui/src/chrome.tsx
+          grep -q "open_log_folder" src-tauri/src/main.rs
+          grep -q "event=app.start" src-tauri/src/main.rs
+          grep -q "quota.probe.error" src-tauri/src/main.rs
+          grep -q "preloadModule" src-tauri/src/quota.rs
+          grep -q "QUOTA_RETRY_MS" src-tauri/src/quota.rs
+          grep -q "redact" src-tauri/src/audit.rs
+          ! grep -q "Logs are not implemented yet" ui/src/chrome.tsx
           grep -q "Leak check is not implemented yet" ui/src/chrome.tsx
           ! grep -rnE "Settings saved|Vault exported|LOG_SEED|Save settings" ui/src
           ! grep -q '"csp": null' src-tauri/tauri.conf.json
@@ -170,7 +181,7 @@ jobs:
           grep -q "TAURI_SIGNING_PRIVATE_KEY" .github/workflows/release.yml
           grep -q "latest.json" .github/workflows/release.yml
           ! grep -q "TAURI_SIGNING" .github/workflows/ci.yml
-          grep -q "panel loaded" src-tauri/src/webview_host.rs
+          grep -q "panel.loaded" src-tauri/src/webview_host.rs
           # Sidebar quota (Feunix 2026-12-17): read inside the
           # account page only, throttled, unknown stays honest.
           grep -q "QUOTA_INTERVAL_MS" src-tauri/src/quota.rs
@@ -234,8 +245,8 @@ jobs:
           pnpm run build
       - name: clippy (all targets)
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: quota unit tests
-        run: "cargo test -p lobby quota::"
+      - name: quota and audit unit tests
+        run: "cargo test -p lobby -- quota:: audit::"
       - name: build NSIS (WebView2 downloadBootstrapper)
         shell: pwsh
         working-directory: src-tauri
@@ -275,7 +286,7 @@ jobs:
           while ((Get-Date) -lt $deadline) {
             if ($p.HasExited) { break }
             $log = Read-SharedLog "lobby-stderr.log"
-            if ($log -match "cast ICoreWebView2_3 ok" -and $log -match "cast ICoreWebView2_19 ok" -and $log -match "route restored c-1 kind=direct" -and $log -match "panel load c-1 url=https://example.com/" -and $log -match "panel loaded c-1 url=https://example.com/" -and $log -match "telemetry opened \d+ of \d+ processes") { $evidenced = $true; break }
+            if ($log -match "event=panel.cast interface=ICoreWebView2_3 ok=true" -and $log -match "event=panel.cast interface=ICoreWebView2_19 ok=true" -and $log -match "event=route.restored id=c-1 name=Research kind=direct" -and $log -match "event=panel.create id=c-1 target=example.com/" -and $log -match "event=panel.loaded id=c-1 target=example.com/" -and $log -match "event=telemetry.processes opened=\d+ total=\d+") { $evidenced = $true; break }
             Start-Sleep -Seconds 2
           }
           $netd = Get-Process -Name "lobby-netd" -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -285,17 +296,17 @@ jobs:
           if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force; $p.WaitForExit() }
           Get-Content lobby-stderr.log
           if ($exitedEarly) { throw "lobby.exe exited early (code $($p.ExitCode)) before cast evidence" }
-          if (-not (Select-String -Path lobby-stderr.log -Pattern "cast ICoreWebView2_3 ok")) { throw "ICoreWebView2_3 cast not evidenced within 90s" }
-          if (-not (Select-String -Path lobby-stderr.log -Pattern "cast ICoreWebView2_19 ok")) { throw "ICoreWebView2_19 cast not evidenced within 90s" }
-          if (-not (Select-String -Path lobby-stderr.log -Pattern "route restored c-1 kind=direct")) { throw "assigned Direct route not restored at startup" }
-          if (-not (Select-String -Path lobby-stderr.log -Pattern "panel load c-1 url=https://example.com/")) { throw "Character panel did not load its URL (Gate A item 1)" }
-          if (-not (Select-String -Path lobby-stderr.log -Pattern "panel loaded c-1 url=https://example.com/")) { throw "Character panel load never finished (Gate C panel evidence)" }
+          if (-not (Select-String -Path lobby-stderr.log -Pattern "event=panel.cast interface=ICoreWebView2_3 ok=true")) { throw "ICoreWebView2_3 cast not evidenced within 90s" }
+          if (-not (Select-String -Path lobby-stderr.log -Pattern "event=panel.cast interface=ICoreWebView2_19 ok=true")) { throw "ICoreWebView2_19 cast not evidenced within 90s" }
+          if (-not (Select-String -Path lobby-stderr.log -Pattern "event=route.restored id=c-1 name=Research kind=direct")) { throw "assigned Direct route not restored at startup" }
+          if (-not (Select-String -Path lobby-stderr.log -Pattern "event=panel.create id=c-1 target=example.com/")) { throw "Character panel did not load its URL (Gate A item 1)" }
+          if (-not (Select-String -Path lobby-stderr.log -Pattern "event=panel.loaded id=c-1 target=example.com/")) { throw "Character panel load never finished (Gate C panel evidence)" }
           if (Test-Path (Join-Path $dataDir "accounts\c-99")) { throw "pending profile delete not completed at startup (Gate A item 3)" }
           $roster = Get-Content (Join-Path $dataDir "roster.json") -Raw | ConvertFrom-Json
           if ($roster.next_id -lt 1) { throw "next_id not persisted monotonic (Gate A item 3)" }
-          if (-not (Select-String -Path lobby-stderr.log -Pattern "telemetry opened")) { throw "telemetry process-tree filter not evidenced (Gate B item 11)" }
+          if (-not (Select-String -Path lobby-stderr.log -Pattern "event=telemetry.processes")) { throw "telemetry process-tree filter not evidenced (Gate B item 11)" }
           Write-Host "Gate A evidence: panel URL loaded, stale profile deleted, next_id=$($roster.next_id) persisted"
-          Write-Host "Gate B evidence: telemetry opened only account process trees"
+          Write-Host "Gate B evidence: telemetry opened only account process trees (event=telemetry.processes)"
       - name: HWND capture, dark caption proof (PrintWindow)
         shell: pwsh
         run: |
@@ -347,7 +358,7 @@ jobs:
             if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force; $p.WaitForExit() }
             Get-Content lobby-caption-stderr.log -ErrorAction SilentlyContinue
           }
-          if (-not (Select-String -Path lobby-caption-stderr.log -Pattern "dark caption immersive -> Ok")) { throw "dark caption immersive not evidenced" }
+          if (-not (Select-String -Path lobby-caption-stderr.log -Pattern "event=window.dark_caption immersive_ok=true")) { throw "dark caption immersive not evidenced" }
       - name: window geometry stress (real Lobby, no freeze)
         shell: pwsh
         run: |
@@ -412,8 +423,8 @@ jobs:
             if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force; $p.WaitForExit() }
             Get-Content lobby-geometry-stderr.log -ErrorAction SilentlyContinue
           }
-          if (-not (Select-String -Path lobby-geometry-stderr.log -Pattern "lobby: clamp (ok|correct|skip)")) { throw "clamp decision log not evidenced" }
-          if (Select-String -Path lobby-geometry-stderr.log -Pattern "clamp breaker tripped") { throw "clamp breaker tripped during geometry stress" }
+          if (-not (Select-String -Path lobby-geometry-stderr.log -Pattern "event=window.clamp_(ok|correct|skip)")) { throw "clamp decision log not evidenced" }
+          if (Select-String -Path lobby-geometry-stderr.log -Pattern "event=window.clamp_breaker") { throw "clamp breaker tripped during geometry stress" }
       - name: full-flow self-test (create, import conf, assign, panel load, CRUD, no netd window)
         shell: pwsh
         run: |
@@ -463,7 +474,7 @@ jobs:
             "selftest ok",
             "create character standby/closed",
             "assign direct",
-            "panel loaded .*url=https://example.com/",
+            "event=panel.loaded .*target=example.com/",
             "direct probe public example.com:443 = 200",
             "direct probe loopback blocked = 502",
             "direct probe LAN blocked = 502",
@@ -505,7 +516,7 @@ jobs:
             # 100%: logical 1280x800 @DSF 1. 125%: logical 1024x640
             # @DSF 1.25 (physical 1280x800), proving the smaller
             # logical viewport Windows 125% scaling produces.
-            foreach ($shot in @(@("edge-100.png", "1", "1280,800", ""), @("edge-125.png", "1.25", "1024,640", ""), @("state-runtime.png", "1", "1280,800", "?qa=runtime"), @("state-tunnel.png", "1", "1280,800", "?qa=tunnel"), @("state-empty.png", "1", "1280,800", "?qa=empty"), @("state-update-checking.png", "1", "1280,800", "?qa=update-checking"), @("state-update-up-to-date.png", "1", "1280,800", "?qa=update-up-to-date"), @("state-update-check-failed.png", "1", "1280,800", "?qa=update-check-failed"), @("state-update-available.png", "1", "1280,800", "?qa=update-available"), @("state-update-downloading.png", "1", "1280,800", "?qa=update-downloading"), @("state-update-failed.png", "1", "1280,800", "?qa=update-failed"), @("state-update-ready.png", "1", "1280,800", "?qa=update-ready"), @("state-offline.png", "1", "1280,800", "?qa=offline"), @("state-warm-cap.png", "1", "1280,800", "?qa=warm-cap"), @("state-kick.png", "1", "1280,800", "?qa=kick"), @("state-external.png", "1", "1280,800", "?qa=external"), @("state-notice.png", "1", "1280,800", "?qa=notice"), @("state-search-empty.png", "1", "1280,800", "?qa=search-empty"))) {
+            foreach ($shot in @(@("edge-100.png", "1", "1280,800", ""), @("edge-125.png", "1.25", "1024,640", ""), @("state-runtime.png", "1", "1280,800", "?qa=runtime"), @("state-tunnel.png", "1", "1280,800", "?qa=tunnel"), @("state-empty.png", "1", "1280,800", "?qa=empty"), @("state-update-checking.png", "1", "1280,800", "?qa=update-checking"), @("state-update-up-to-date.png", "1", "1280,800", "?qa=update-up-to-date"), @("state-update-check-failed.png", "1", "1280,800", "?qa=update-check-failed"), @("state-update-available.png", "1", "1280,800", "?qa=update-available"), @("state-update-downloading.png", "1", "1280,800", "?qa=update-downloading"), @("state-update-failed.png", "1", "1280,800", "?qa=update-failed"), @("state-update-ready.png", "1", "1280,800", "?qa=update-ready"), @("state-offline.png", "1", "1280,800", "?qa=offline"), @("state-warm-cap.png", "1", "1280,800", "?qa=warm-cap"), @("state-kick.png", "1", "1280,800", "?qa=kick"), @("state-external.png", "1", "1280,800", "?qa=external"), @("state-notice.png", "1", "1280,800", "?qa=notice"), @("state-search-empty.png", "1", "1280,800", "?qa=search-empty"), @("state-logs.png", "1", "1280,800", "?qa=logs"), @("state-logs-125.png", "1.25", "1024,640", "?qa=logs"))) {
               $profile = Join-Path $env:RUNNER_TEMP "edge-profile-$($shot[0])"
               $args = @("--headless", "--disable-gpu", "--no-first-run", "--user-data-dir=$profile", "--window-size=$($shot[2])", "--force-device-scale-factor=$($shot[1])", "--virtual-time-budget=5000", "--screenshot=$(Join-Path $PWD $shot[0])", "http://127.0.0.1:4173/$($shot[3])")
               $proc = Start-Process $edge -ArgumentList $args -Wait -NoNewWindow -PassThru -RedirectStandardError "edge-$($shot[0]).log"

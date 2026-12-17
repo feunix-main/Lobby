@@ -38,7 +38,7 @@ pub fn apply_dark_caption(window: &Window) {
         DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWINDOWATTRIBUTE,
     };
     let Ok(raw) = window.hwnd() else {
-        eprintln!("lobby: dark caption skipped, no HWND");
+        crate::audit!(warn, "window.dark_caption_skipped", reason = "no-hwnd");
         return;
     };
     let hwnd = HWND(raw.0);
@@ -72,13 +72,19 @@ pub fn apply_dark_caption(window: &Window) {
             )
         }
     };
-    eprintln!("lobby: dark caption immersive -> {immersive:?}");
     // Windows 11 only; LTSC 19044 rejects these and keeps the
     // immersive dark caption. Never an error path.
     let caption = set(DWMWA_CAPTION_COLOR, &0x000F_1316);
     let text = set(DWMWA_TEXT_COLOR, &0x00B6_C8D8);
     let border = set(DWMWA_BORDER_COLOR, &0x001F_252A);
-    eprintln!("lobby: dark caption colors caption={caption:?} text={text:?} border={border:?}");
+    crate::audit!(
+        debug,
+        "window.dark_caption",
+        immersive_ok = immersive.is_ok(),
+        caption_ok = caption.is_ok(),
+        text_ok = text.is_ok(),
+        border_ok = border.is_ok()
+    );
 }
 
 #[cfg(not(windows))]
@@ -139,8 +145,16 @@ pub fn create_account_webview(
     .on_page_load({
         let id = id.to_string();
         move |_webview, payload| {
-            if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished) {
-                eprintln!("lobby: panel loaded {id} url={}", payload.url());
+            // Host + path only in the audit log: a finished load
+            // can carry a signed or tokened URL in its query.
+            let target = crate::audit::host_path(payload.url().as_ref());
+            match payload.event() {
+                tauri::webview::PageLoadEvent::Started => {
+                    crate::audit!(info, "panel.load_started", id = id, target = target);
+                }
+                tauri::webview::PageLoadEvent::Finished => {
+                    crate::audit!(info, "panel.loaded", id = id, target = target);
+                }
             }
         }
     });
@@ -149,7 +163,12 @@ pub fn create_account_webview(
         LogicalPosition::new(rect.x, rect.y),
         LogicalSize::new(rect.width, rect.height),
     )?;
-    eprintln!("lobby: panel load {id} url={url}");
+    crate::audit!(
+        info,
+        "panel.create",
+        id = id,
+        target = crate::audit::host_path(url)
+    );
     install_com_hooks(&webview, proxy, id);
     Ok(())
 }
@@ -164,6 +183,7 @@ pub fn close_account_webview(app: &AppHandle, id: &str) -> tauri::Result<()> {
         gates.remove(id);
     }
     if let Some(wv) = app.get_webview(&account_label(id)) {
+        crate::audit!(info, "panel.close", id = id);
         wv.close()?;
     }
     Ok(())
@@ -190,6 +210,12 @@ pub fn eval_account(app: &AppHandle, id: &str, script: &str) -> Option<String> {
 pub fn navigate_account(app: &AppHandle, id: &str, url: &str) {
     if let Some(wv) = app.get_webview(&account_label(id)) {
         if let Ok(parsed) = url.parse() {
+            crate::audit!(
+                info,
+                "panel.navigate",
+                id = id,
+                target = crate::audit::host_path(url)
+            );
             let _ = wv.navigate(parsed);
         }
     }
@@ -415,7 +441,11 @@ fn try_suspend(app: &AppHandle, id: &str) {
             let handler =
                 webview2_com::TrySuspendCompletedHandler::create(Box::new(|result, _ok| {
                     if let Err(e) = result {
-                        eprintln!("lobby: TrySuspend completed with error: {e}");
+                        crate::audit!(
+                            warn,
+                            "panel.suspend_error",
+                            category = crate::audit::error_category(&e.to_string())
+                        );
                     }
                     Ok(())
                 }));
@@ -457,22 +487,38 @@ fn install_com_hooks(webview: &tauri::Webview, proxy: &ProxyEndpoint, id: &str) 
         let core = match controller.CoreWebView2() {
             Ok(c) => c,
             Err(e) => {
-                eprintln!("lobby: CoreWebView2() failed: {e}");
+                crate::audit!(
+                    error,
+                    "panel.core_failed",
+                    category = crate::audit::error_category(&e.to_string())
+                );
                 return;
             }
         };
         // Runtime cast evidence (compile success is not evidence).
         match core.cast::<ICoreWebView2_3>() {
-            Ok(_) => eprintln!("lobby: cast ICoreWebView2_3 ok"),
-            Err(e) => eprintln!("lobby: cast ICoreWebView2_3 FAILED: {e}"),
+            Ok(_) => {
+                crate::audit!(debug, "panel.cast", interface = "ICoreWebView2_3", ok = true);
+            }
+            Err(_) => {
+                crate::audit!(warn, "panel.cast", interface = "ICoreWebView2_3", ok = false);
+            }
         }
         match core.cast::<ICoreWebView2_19>() {
             Ok(v19) => {
                 let r =
                     v19.SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL);
-                eprintln!("lobby: cast ICoreWebView2_19 ok; SetMemoryUsageTargetLevel -> {r:?}");
+                crate::audit!(
+                    debug,
+                    "panel.cast",
+                    interface = "ICoreWebView2_19",
+                    ok = true,
+                    memory_target_ok = r.is_ok()
+                );
             }
-            Err(e) => eprintln!("lobby: cast ICoreWebView2_19 FAILED: {e}"),
+            Err(_) => {
+                crate::audit!(warn, "panel.cast", interface = "ICoreWebView2_19", ok = false);
+            }
         }
         let auth_handler = webview2_com::BasicAuthenticationRequestedEventHandler::create(
             Box::new(move |_sender, args| {
@@ -494,9 +540,15 @@ fn install_com_hooks(webview: &tauri::Webview, proxy: &ProxyEndpoint, id: &str) 
         match core.cast::<ICoreWebView2_10>() {
             Ok(v10) => {
                 let r = v10.add_BasicAuthenticationRequested(&auth_handler, &mut auth_cookie);
-                eprintln!("lobby: add_BasicAuthenticationRequested -> {r:?}");
+                crate::audit!(
+                    debug,
+                    "panel.auth_hook",
+                    ok = r.is_ok()
+                );
             }
-            Err(e) => eprintln!("lobby: cast ICoreWebView2_10 FAILED: {e}"),
+            Err(_) => {
+                crate::audit!(warn, "panel.cast", interface = "ICoreWebView2_10", ok = false);
+            }
         }
         // NewWindowRequested (addendum A2): always handled, never
         // opened in the system browser automatically. The URI is
@@ -510,6 +562,12 @@ fn install_com_hooks(webview: &tauri::Webview, proxy: &ProxyEndpoint, id: &str) 
                 let mut uri = windows::core::PWSTR::null();
                 args.Uri(&mut uri)?;
                 let uri = uri.to_string().unwrap_or_default();
+                crate::audit!(
+                    info,
+                    "panel.external_link_request",
+                    id = account_id,
+                    target = crate::audit::host_path(&uri)
+                );
                 let _ = app_handle.emit(
                     "external-link",
                     serde_json::json!({ "url": uri, "id": account_id }),
@@ -518,7 +576,7 @@ fn install_com_hooks(webview: &tauri::Webview, proxy: &ProxyEndpoint, id: &str) 
             }));
         let mut cookie = 0i64;
         let r = core.add_NewWindowRequested(&nw_handler, &mut cookie);
-        eprintln!("lobby: add_NewWindowRequested -> {r:?}");
+        crate::audit!(debug, "panel.new_window_hook", ok = r.is_ok());
     });
 }
 
@@ -622,11 +680,18 @@ mod windows_telemetry {
         // never every process on the OS.
         let root_pids: Vec<u32> = roots.iter().map(|(_, pid)| *pid).collect();
         let tree = lobby_core::tier::descendant_pids(&root_pids, &parents);
-        eprintln!(
-            "lobby: telemetry opened {} of {} processes",
-            tree.len(),
-            parents.len()
-        );
+        {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static LAST_TREE: AtomicUsize = AtomicUsize::new(usize::MAX);
+            if LAST_TREE.swap(tree.len(), Ordering::Relaxed) != tree.len() {
+                crate::audit!(
+                    debug,
+                    "telemetry.processes",
+                    opened = tree.len(),
+                    total = parents.len()
+                );
+            }
+        }
         let mut usage: HashMap<u32, u64> = HashMap::new();
         for pid in &tree {
             if let Some(bytes) = process_private_usage(*pid) {

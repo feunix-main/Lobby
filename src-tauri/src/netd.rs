@@ -180,7 +180,11 @@ impl NetdClient {
             std::thread::spawn(move || {
                 for line in BufReader::new(stderr).lines() {
                     match line {
-                        Ok(line) => eprintln!("{line}"),
+                        Ok(line) => {
+                            // Daemon stderr, redacted by the audit
+                            // pipeline like every other line.
+                            crate::audit!(info, "netd.stderr", message = line);
+                        }
                         Err(_) => break,
                     }
                 }
@@ -230,6 +234,7 @@ impl NetdClient {
                     }
                 }
                 // Daemon stdout closed: it died. Fail every waiter.
+                crate::audit!(error, "netd.exit");
                 alive.store(false, Ordering::SeqCst);
                 if let Ok(mut map) = pending.lock() {
                     for (_, tx) in map.drain() {
