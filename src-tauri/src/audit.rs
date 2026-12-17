@@ -234,6 +234,32 @@ fn secret_key(key: &str) -> bool {
     })
 }
 
+/// Strict email shape: a redaction false positive here once
+/// ate a window-geometry field (`outer=1280x740@-8.0,-8.0`),
+/// so the domain must be plain labels with an alphabetic TLD.
+fn looks_like_email(token: &str) -> bool {
+    let Some((local, domain)) = token.split_once('@') else {
+        return false;
+    };
+    if local.is_empty()
+        || !local
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '%' | '+' | '-'))
+    {
+        return false;
+    }
+    let mut labels = domain.split('.');
+    let Some(tld) = labels.next_back() else {
+        return false;
+    };
+    labels.next().is_some()
+        && tld.len() >= 2
+        && tld.chars().all(|c| c.is_ascii_alphabetic())
+        && domain
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+}
+
 fn looks_like_secret_run(token: &str) -> bool {
     let token = token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '+' && c != '/' && c != '=' && c != '-' && c != '_');
     if token.len() < 32 {
@@ -283,8 +309,7 @@ pub fn redact(line: &str) -> String {
                 out.push_str("=[redacted]");
                 continue;
             }
-            if value.contains('@')
-                && value.rsplit('@').next().is_some_and(|d| d.contains('.'))
+            if looks_like_email(value)
             {
                 out.push_str(key);
                 out.push_str("=[email]");
@@ -293,7 +318,7 @@ pub fn redact(line: &str) -> String {
             out.push_str(token);
             continue;
         }
-        if token.contains('@') && token.rsplit('@').next().is_some_and(|d| d.contains('.')) {
+        if looks_like_email(token) {
             out.push_str("[email]");
             continue;
         }
@@ -468,6 +493,9 @@ mod tests {
         assert!(out.contains("name=Zen"), "{out}");
         assert!(out.contains("percent=59"), "{out}");
         assert!(out.contains("route_kind=wireguard"), "{out}");
+        // Geometry fields with @ coordinates are not emails.
+        let geo = redact("event=window.clamp_ok outer=1280x740@-8.0,-8.0 scale=1");
+        assert!(geo.contains("outer=1280x740@-8.0,-8.0"), "{geo}");
     }
 
     #[test]
