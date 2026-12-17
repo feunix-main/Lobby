@@ -2421,10 +2421,15 @@ async fn open_external(url: String) -> Result<(), String> {
 
 async fn open_external_inner(url: String) -> Result<(), String> {
     audit!(info, "external.open", target = audit::host_path(&url));
-    if !(url.starts_with("https://") || url.starts_with("http://")) {
+    // Host-side enforcement, independent of the UI guard: parse
+    // the URL and require an http(s) scheme with a real host, so
+    // prefix tricks and handler schemes never reach ShellExecute.
+    let parsed = tauri::Url::parse(&url)
+        .map_err(|_| "only http and https links open externally".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
         return Err("only http and https links open externally".to_string());
     }
-    shell_open(&url)
+    shell_open(parsed.as_str())
 }
 
 /// A5 install action: fetch the Microsoft WebView2 Evergreen
