@@ -187,6 +187,7 @@ jobs:
         run: |
           pnpm install --frozen-lockfile
           pnpm exec biome ci .
+          node --test src/update.test.ts
           pnpm run build
   windows:
     runs-on: windows-latest
@@ -497,7 +498,7 @@ jobs:
             # 100%: logical 1280x800 @DSF 1. 125%: logical 1024x640
             # @DSF 1.25 (physical 1280x800), proving the smaller
             # logical viewport Windows 125% scaling produces.
-            foreach ($shot in @(@("edge-100.png", "1", "1280,800", ""), @("edge-125.png", "1.25", "1024,640", ""), @("state-runtime.png", "1", "1280,800", "?qa=runtime"), @("state-tunnel.png", "1", "1280,800", "?qa=tunnel"), @("state-empty.png", "1", "1280,800", "?qa=empty"), @("state-update-available.png", "1", "1280,800", "?qa=update-available"), @("state-update-downloading.png", "1", "1280,800", "?qa=update-downloading"), @("state-update-failed.png", "1", "1280,800", "?qa=update-failed"), @("state-update-ready.png", "1", "1280,800", "?qa=update-ready"), @("state-offline.png", "1", "1280,800", "?qa=offline"), @("state-warm-cap.png", "1", "1280,800", "?qa=warm-cap"), @("state-kick.png", "1", "1280,800", "?qa=kick"), @("state-external.png", "1", "1280,800", "?qa=external"), @("state-notice.png", "1", "1280,800", "?qa=notice"), @("state-search-empty.png", "1", "1280,800", "?qa=search-empty"))) {
+            foreach ($shot in @(@("edge-100.png", "1", "1280,800", ""), @("edge-125.png", "1.25", "1024,640", ""), @("state-runtime.png", "1", "1280,800", "?qa=runtime"), @("state-tunnel.png", "1", "1280,800", "?qa=tunnel"), @("state-empty.png", "1", "1280,800", "?qa=empty"), @("state-update-checking.png", "1", "1280,800", "?qa=update-checking"), @("state-update-up-to-date.png", "1", "1280,800", "?qa=update-up-to-date"), @("state-update-check-failed.png", "1", "1280,800", "?qa=update-check-failed"), @("state-update-available.png", "1", "1280,800", "?qa=update-available"), @("state-update-downloading.png", "1", "1280,800", "?qa=update-downloading"), @("state-update-failed.png", "1", "1280,800", "?qa=update-failed"), @("state-update-ready.png", "1", "1280,800", "?qa=update-ready"), @("state-offline.png", "1", "1280,800", "?qa=offline"), @("state-warm-cap.png", "1", "1280,800", "?qa=warm-cap"), @("state-kick.png", "1", "1280,800", "?qa=kick"), @("state-external.png", "1", "1280,800", "?qa=external"), @("state-notice.png", "1", "1280,800", "?qa=notice"), @("state-search-empty.png", "1", "1280,800", "?qa=search-empty"))) {
               $profile = Join-Path $env:RUNNER_TEMP "edge-profile-$($shot[0])"
               $args = @("--headless", "--disable-gpu", "--no-first-run", "--user-data-dir=$profile", "--window-size=$($shot[2])", "--force-device-scale-factor=$($shot[1])", "--virtual-time-budget=5000", "--screenshot=$(Join-Path $PWD $shot[0])", "http://127.0.0.1:4173/$($shot[3])")
               $proc = Start-Process $edge -ArgumentList $args -Wait -NoNewWindow -PassThru -RedirectStandardError "edge-$($shot[0]).log"

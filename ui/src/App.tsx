@@ -17,11 +17,16 @@ import {
   RuntimeMissingView,
   type RuntimeState,
   TunnelDroppedView,
-  type UpdateState,
   WakeFailedView,
   WakeView,
   WarmCapView,
 } from "./edge";
+import {
+  isTopBandUpdate,
+  type UpdateCheckResult,
+  type UpdateState,
+  updateCheckOutcome,
+} from "./update";
 
 /**
  * PR3 chrome views on the PR2 roster and PR1 shell: fixed 272px
@@ -532,15 +537,21 @@ export function App() {
     qa === "wake" ? "c-5" : null,
   );
   const [update, setUpdate] = useState<UpdateState>(
-    qa === "update-available"
-      ? { kind: "available", version: "0.2.0" }
-      : qa === "update-downloading"
-        ? { kind: "downloading", version: "0.2.0", percent: 42 }
-        : qa === "update-failed"
-          ? { kind: "failed" }
-          : qa === "update-ready"
-            ? { kind: "ready", version: "0.2.0", closing: ["Research"] }
-            : { kind: "idle" },
+    qa === "update-checking"
+      ? { kind: "checking" }
+      : qa === "update-up-to-date"
+        ? { kind: "upToDate", version: "0.2.1" }
+        : qa === "update-check-failed"
+          ? { kind: "checkFailed" }
+          : qa === "update-available"
+            ? { kind: "available", version: "0.2.1" }
+            : qa === "update-downloading"
+              ? { kind: "downloading", version: "0.2.1", percent: 42 }
+              : qa === "update-failed"
+                ? { kind: "failed" }
+                : qa === "update-ready"
+                  ? { kind: "ready", version: "0.2.1", closing: ["Research"] }
+                  : { kind: "idle" },
   );
   const [pools, setPools] = useState<Pool[]>([]);
   const [nameForm, setNameForm] = useState<{
@@ -774,6 +785,16 @@ export function App() {
         return;
       }
       const target = characters.find((c) => c.id === id);
+      // Clicking a Character always returns to its panel:
+      // any open chrome view, confirmation, or edge surface
+      // closes first (waking a Discarded Character still
+      // shows its calm surface below).
+      if (action === "select") {
+        setView(null);
+        setConfirmation(null);
+        setEdge(null);
+        setNameForm(null);
+      }
       // Section 1: a third Warm at cap asks first; no silent
       // LRU demotion on the explicit Warm path.
       if (
@@ -925,22 +946,21 @@ export function App() {
   // clicks only. Verification failure is the failed state and
   // never offers install-anyway; restart is never automatic.
   const updateCheck = useCallback(() => {
+    if (update.kind === "checking") return;
+    setUpdate({ kind: "checking" });
     if (!inTauri) {
-      setUpdate({ kind: "available", version: "0.2.0" });
+      window.setTimeout(
+        () => setUpdate({ kind: "available", version: "0.2.1" }),
+        800,
+      );
       return;
     }
-    void invoke<{ version: string | null }>("update_check")
-      .then((result) =>
-        setUpdate(
-          result.version
-            ? { kind: "available", version: result.version }
-            : { kind: "idle" },
-        ),
-      )
-      .catch(() => setUpdate({ kind: "failed" }));
-  }, []);
+    void invoke<UpdateCheckResult>("update_check")
+      .then((result) => setUpdate(updateCheckOutcome(result)))
+      .catch(() => setUpdate(updateCheckOutcome(null)));
+  }, [update.kind]);
   const updateDownload = useCallback(() => {
-    const version = update.kind === "available" ? update.version : "0.2.0";
+    const version = update.kind === "available" ? update.version : "0.2.1";
     setUpdate({ kind: "downloading", version, percent: null });
     if (!inTauri) {
       window.setTimeout(
@@ -1123,21 +1143,6 @@ export function App() {
               {label}
             </button>
           ))}
-          {chromeView && characters.length > 0 && edge?.kind !== "runtime" ? (
-            <button
-              type="button"
-              className="pressable border border-transparent px-3 py-2 text-left text-ink2 transition-colors duration-150 hover:bg-hover hover:text-ink1"
-              style={{ borderRadius: "var(--r-md)" }}
-              onClick={() => {
-                setView(null);
-                setConfirmation(null);
-                setEdge(null);
-                setWakingId(null);
-              }}
-            >
-              Back to Character
-            </button>
-          ) : null}
           <p className="px-3 pt-1 font-mono text-[11px] text-ink4">
             {active ? 1 : 0}A / {warmCount}W
           </p>
@@ -1168,7 +1173,7 @@ export function App() {
             failClosed ||
             offline ||
             notice ||
-            (view === null && update.kind !== "idle")
+            (view === null && isTopBandUpdate(update))
               ? "info-bar-notice"
               : ""
           }`}
@@ -1227,7 +1232,7 @@ export function App() {
                 Retry connection
               </button>
             </>
-          ) : view === null && update.kind !== "idle" ? (
+          ) : view === null && isTopBandUpdate(update) ? (
             <>
               <span
                 className="inline-block h-[5px] w-[5px] shrink-0 rotate-45"

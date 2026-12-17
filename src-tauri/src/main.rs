@@ -530,11 +530,22 @@ fn plan_transitions(state: &HostState, transitions: &[Transition]) -> Transition
                 to: t.to,
                 demoted_by_cap: t.demoted_by_cap,
                 name: state.name_of(&t.id),
+                // No route assigned yet: create the panel blank
+                // behind the route-not-set-up surface instead of
+                // navigating into a tunnel error page that then
+                // sticks after a pool is assigned. Assigning a
+                // pool navigates to the real URL.
                 url: state
                     .characters
                     .iter()
                     .find(|c| c.id == t.id)
-                    .map(|c| c.url.clone())
+                    .map(|c| {
+                        if c.pool_id.is_some() {
+                            c.url.clone()
+                        } else {
+                            "about:blank".to_string()
+                        }
+                    })
                     .unwrap_or_else(default_url),
                 proxy: state.proxy_endpoint(&t.id),
             })
@@ -560,6 +571,23 @@ fn apply_plan(app: &tauri::AppHandle, plan: &TransitionPlan) -> Result<Vec<Strin
             &step.proxy,
         )
         .map_err(|e| e.to_string())?;
+        if step.url == "about:blank" {
+            let target = app
+                .state::<Host>()
+                .0
+                .lock()
+                .ok()
+                .and_then(|state| {
+                    state
+                        .characters
+                        .iter()
+                        .find(|c| c.id == step.id && c.pool_id.is_some())
+                        .map(|c| c.url.clone())
+                });
+            if let Some(url) = target {
+                webview_host::navigate_account(app, &step.id, &url);
+            }
+        }
         if step.demoted_by_cap {
             notices.push(format!(
                 "{} discarded to keep the 1 Active / 2 Warm limit",
@@ -645,7 +673,7 @@ async fn add_character(
     // Mutate + snapshot under the lock; the netd RPC, WebView2
     // creation, and file write all run after it is released
     // (Gate B item 6).
-    let (id, port, token, client, plan, snapshot) = {
+    let (id, port, token, client, plan, snapshot, early_dto) = {
         let mut state = lock(&host)?;
         state.next_id += 1;
         let id = format!("c-{}", state.next_id);
@@ -679,8 +707,12 @@ async fn add_character(
             .map_err(|e| format!("select failed: {e:?}"))?;
         let plan = plan_transitions(&state, &transitions);
         let snapshot = roster_file_snapshot(&state);
-        (id, port, token, state.netd.clone(), plan, snapshot)
+        let early_dto = state.dto(Vec::new());
+        (id, port, token, state.netd.clone(), plan, snapshot, early_dto)
     };
+    // The sidebar must show the new Character now, not after
+    // WebView2 creation finishes below.
+    let _ = app.emit("roster", early_dto);
     persist_file(&app, &snapshot)?;
     // New account starts closed (standby, zero traffic) until a
     // route is explicitly assigned.
@@ -815,11 +847,17 @@ async fn rename_character(
         if let Some(url) = validated {
             c.url = url;
         }
-        (c.url.clone(), roster_file_snapshot(&state))
+        (
+            c.pool_id.as_ref().map(|_| c.url.clone()),
+            roster_file_snapshot(&state),
+        )
     };
     persist_file(&app, &snapshot)?;
-    // Live panel follows the edited URL immediately.
-    webview_host::navigate_account(&app, &id, &target);
+    // Live panel follows the edited URL immediately, unless it
+    // has no route yet and must stay blank.
+    if let Some(target) = target {
+        webview_host::navigate_account(&app, &id, &target);
+    }
     Ok(lock(&host)?.dto(Vec::new()))
 }
 
@@ -834,16 +872,19 @@ async fn navigate_character(
     url: String,
 ) -> Result<RosterDto, String> {
     let url = validate_url(&url)?;
-    let snapshot = {
+    let (snapshot, has_route) = {
         let mut state = lock(&host)?;
         let Some(c) = state.characters.iter_mut().find(|c| c.id == id) else {
             return Err(format!("unknown character {id}"));
         };
         c.url = url.clone();
-        roster_file_snapshot(&state)
+        let has_route = c.pool_id.is_some();
+        (roster_file_snapshot(&state), has_route)
     };
     persist_file(&app, &snapshot)?;
-    webview_host::navigate_account(&app, &id, &url);
+    if has_route {
+        webview_host::navigate_account(&app, &id, &url);
+    }
     Ok(lock(&host)?.dto(Vec::new()))
 }
 
@@ -974,7 +1015,7 @@ async fn assign_pool(
     id: String,
     pool_id: Option<String>,
 ) -> Result<RosterDto, String> {
-    let (route, seq, snapshot) = {
+    let (route, seq, snapshot, target_url) = {
         let mut state = lock(&host)?;
         let route = match pool_id.as_deref() {
             None => netd::RouteConfig::closed(),
@@ -997,16 +1038,25 @@ async fn assign_pool(
             return Err(format!("unknown character {id}"));
         };
         c.pool_id = pool_id.clone();
+        let target_url = c.url.clone();
         state.routes.insert(id.clone(), route.clone());
         let seq = state.alloc_route_seq(&id);
-        (route, seq, roster_file_snapshot(&state))
+        (route, seq, roster_file_snapshot(&state), target_url)
     };
     persist_file(&app, &snapshot)?;
     eprintln!(
         "lobby: route assigned {id} kind={} pool={:?}",
         route.kind, pool_id
     );
-    apply_route(&host, &id, &route, seq)
+    let dto = apply_route(&host, &id, &route, seq)?;
+    // Explicit assign is the moment traffic may start: load
+    // the panel through the new route instead of leaving the
+    // blank (or earlier error) page in place. A closed route
+    // navigates nowhere; fail-closed is preserved.
+    if route.kind != "closed" {
+        webview_host::navigate_account(&app, &id, &target_url);
+    }
+    Ok(dto)
 }
 
 /// Apply one sequenced route intent to netd (Gate C item 10).
@@ -1522,7 +1572,8 @@ fn selftest_probe(port: u16, token: &str, target: &str) -> Result<u16, String> {
 }
 
 async fn run_selftest(app: &tauri::AppHandle) -> Result<(), String> {
-    // Create: starts closed/standby, panel created at its URL.
+    // Create: starts closed/standby, panel created blank
+    // behind route-not-set-up, roster emitted immediately.
     let dto = add_character(
         app.clone(),
         app.state(),
@@ -1558,14 +1609,9 @@ async fn run_selftest(app: &tauri::AppHandle) -> Result<(), String> {
         character.routing == "direct" && character.route_kind == "direct",
         "assign direct",
     )?;
-    navigate_character(
-        app.clone(),
-        app.state(),
-        id.clone(),
-        "https://example.com/".to_string(),
-    )
-    .await?;
-    eprintln!("lobby: selftest step ok: panel navigate example.com");
+    // No explicit navigate: assigning the route above must
+    // load the panel itself (CI asserts the panel-loaded log).
+    eprintln!("lobby: selftest step ok: assign navigates panel");
 
     // Endpoint probes: public target connects, loopback and LAN
     // are SSRF-blocked on the Direct route (item 14).
@@ -1693,6 +1739,7 @@ struct PendingUpdate(Mutex<Option<tauri_plugin_updater::Update>>);
 #[derive(serde::Serialize)]
 struct UpdateCheckDto {
     version: Option<String>,
+    current_version: String,
 }
 
 #[tauri::command]
@@ -1705,7 +1752,10 @@ async fn update_check(
     let update = updater.check().await.map_err(|e| e.to_string())?;
     let version = update.as_ref().map(|u| u.version.clone());
     *pending.0.lock().map_err(|_| "update state poisoned")? = update;
-    Ok(UpdateCheckDto { version })
+    Ok(UpdateCheckDto {
+        version,
+        current_version: app.package_info().version.to_string(),
+    })
 }
 
 #[tauri::command]
