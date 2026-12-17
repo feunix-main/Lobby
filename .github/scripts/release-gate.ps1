@@ -115,7 +115,7 @@ function Start-LobbyAndWait($exe, $logName) {
   while ((Get-Date) -lt $deadline) {
     if ($p.HasExited) { break }
     $text = Read-SharedLog $log
-    if ($text -match "cast ICoreWebView2_3 ok" -and $text -match "cast ICoreWebView2_19 ok") { $cast = $true; break }
+    if ($text -match "event=panel.cast interface=ICoreWebView2_3 ok=true" -and $text -match "event=panel.cast interface=ICoreWebView2_19 ok=true") { $cast = $true; break }
     Start-Sleep -Seconds 2
   }
   if ($p.HasExited) { throw "installed lobby.exe exited early (code $($p.ExitCode)); log: $(Read-SharedLog $log)" }
@@ -363,7 +363,7 @@ try {
   $ev.seed = "roster.json with one entry (Research, port 23100) written to %APPDATA%\asia.moderator.lobby before first launch; the app has no smoke CLI or seed env var"
 
   $appProc = Start-LobbyAndWait $exe "lobby-stderr-100.log"
-  $ev.launch_100 = [ordered]@{ pid = $appProc.Id; cast_evidence = "cast ICoreWebView2_3 ok + cast ICoreWebView2_19 ok in stderr"; responsive = $appProc.Responding }
+  $ev.launch_100 = [ordered]@{ pid = $appProc.Id; cast_evidence = "event=panel.cast ICoreWebView2_3/19 ok=true in stderr"; responsive = $appProc.Responding }
   $descendants = @(Get-Descendants $appProc.Id)
   $ev.process_tree = @($descendants | ForEach-Object { [ordered]@{ pid = [int]$_.ProcessId; parent_pid = [int]$_.ParentProcessId; name = $_.Name } })
   $webview2Count = @($descendants | Where-Object { $_.Name -eq "msedgewebview2.exe" }).Count
