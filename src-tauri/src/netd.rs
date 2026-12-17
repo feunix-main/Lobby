@@ -67,6 +67,39 @@ impl RouteConfig {
     }
 }
 
+/// Route to apply during a netd respawn sync, decided at the
+/// moment of the set_route call, never from the respawn snapshot
+/// alone: intent recorded after the snapshot (newer sequence)
+/// wins, a Character that no longer exists or whose current
+/// sequence somehow predates the snapshot gets a closed route,
+/// and the snapshot route itself is applied only when it is
+/// still the current intent. A stale snapshot route (possibly
+/// Direct) must never go live on the new daemon, not even
+/// briefly while other Characters sync.
+pub fn respawn_route(
+    snapshot: (RouteConfig, u64),
+    current: Option<(RouteConfig, u64)>,
+) -> (RouteConfig, u64) {
+    match current {
+        Some((route, seq)) if seq >= snapshot.1 => (route, seq),
+        _ => (RouteConfig::closed(), snapshot.1),
+    }
+}
+
+/// Characters present now that a respawn sync has not covered
+/// yet (added while the respawn was running). The respawn sweep
+/// repeats until this is empty, so every Character existing at
+/// respawn completion is opened on the new daemon.
+pub fn respawn_missing<'a>(
+    current_ids: impl Iterator<Item = &'a str>,
+    synced: &std::collections::HashSet<String>,
+) -> Vec<String> {
+    current_ids
+        .filter(|id| !synced.contains(*id))
+        .map(str::to_string)
+        .collect()
+}
+
 #[derive(Deserialize, Clone, Debug)]
 pub struct AccountStatus {
     pub id: String,
@@ -374,4 +407,54 @@ pub fn generate_token() -> String {
             .expect("read /dev/urandom");
     }
     buf.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn direct() -> RouteConfig {
+        RouteConfig {
+            kind: "direct".to_string(),
+            addr: None,
+            username: None,
+            password: None,
+            proton: false,
+            wg: None,
+        }
+    }
+
+    #[test]
+    fn respawn_never_applies_stale_snapshot_route() {
+        // Snapshot says Direct at seq 5; intent recorded during
+        // the respawn closed the route at seq 6. The closed
+        // intent is applied, Direct never reaches the new daemon.
+        let (route, seq) = respawn_route((direct(), 5), Some((RouteConfig::closed(), 6)));
+        assert_eq!(route.kind, "closed");
+        assert_eq!(seq, 6);
+        // Snapshot still current: applied as-is.
+        let (route, seq) = respawn_route((direct(), 5), Some((direct(), 5)));
+        assert_eq!(route.kind, "direct");
+        assert_eq!(seq, 5);
+        // Character gone during respawn: closed, never snapshot.
+        let (route, seq) = respawn_route((direct(), 5), None);
+        assert_eq!(route.kind, "closed");
+        assert_eq!(seq, 5);
+        // Current sequence predating the snapshot is not trusted.
+        let (route, seq) = respawn_route((direct(), 5), Some((direct(), 4)));
+        assert_eq!(route.kind, "closed");
+        assert_eq!(seq, 5);
+    }
+
+    #[test]
+    fn respawn_sweep_covers_characters_added_during_respawn() {
+        let synced: std::collections::HashSet<String> =
+            ["c-1".to_string(), "c-2".to_string()].into_iter().collect();
+        // c-3 was added while the respawn sync ran.
+        assert_eq!(
+            respawn_missing(["c-1", "c-2", "c-3"].into_iter(), &synced),
+            vec!["c-3".to_string()]
+        );
+        assert!(respawn_missing(["c-1", "c-2"].into_iter(), &synced).is_empty());
+    }
 }
