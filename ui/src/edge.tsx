@@ -374,6 +374,31 @@ export function ExternalLinkView({
  * failure never offers install-anyway, and restart is
  * never automatic. */
 
+/** One failed-update row: crimson diamond, message, retry. */
+function UpdateAlertRow({
+  text,
+  onRetry,
+}: {
+  text: string;
+  onRetry: () => void;
+}) {
+  return (
+    <div className="flex flex-wrap items-center gap-3">
+      <span
+        className="flex flex-1 items-center gap-2 text-crimson"
+        role="alert"
+      >
+        <span
+          className="inline-block h-[5px] w-[5px] shrink-0 rotate-45 bg-crimson"
+          aria-hidden="true"
+        />
+        {text}
+      </span>
+      <Secondary onClick={onRetry}>Try again</Secondary>
+    </div>
+  );
+}
+
 export function UpdateRow({
   state,
   onDownload,
@@ -414,19 +439,7 @@ export function UpdateRow({
         </div>
       ) : null}
       {state.kind === "checkFailed" ? (
-        <div className="flex flex-wrap items-center gap-3">
-          <span
-            className="flex flex-1 items-center gap-2 text-crimson"
-            role="alert"
-          >
-            <span
-              className="inline-block h-[5px] w-[5px] shrink-0 rotate-45 bg-crimson"
-              aria-hidden="true"
-            />
-            Could not check for updates.
-          </span>
-          <Secondary onClick={onRetry}>Try again</Secondary>
-        </div>
+        <UpdateAlertRow text="Could not check for updates." onRetry={onRetry} />
       ) : null}
       {state.kind === "available" ? (
         <div className="flex flex-wrap items-center gap-3">
@@ -444,19 +457,10 @@ export function UpdateRow({
         </p>
       ) : null}
       {state.kind === "failed" ? (
-        <div className="flex flex-wrap items-center gap-3">
-          <span
-            className="flex flex-1 items-center gap-2 text-crimson"
-            role="alert"
-          >
-            <span
-              className="inline-block h-[5px] w-[5px] shrink-0 rotate-45 bg-crimson"
-              aria-hidden="true"
-            />
-            Update not verified — not installed.
-          </span>
-          <Secondary onClick={onRetry}>Try again</Secondary>
-        </div>
+        <UpdateAlertRow
+          text="Update not verified — not installed."
+          onRetry={onRetry}
+        />
       ) : null}
       {state.kind === "ready" ? (
         <div>

@@ -776,18 +776,28 @@ fn sync_netd(
     routing
 }
 
-#[tauri::command]
-async fn roster_snapshot(host: tauri::State<'_, Host>) -> Result<RosterDto, String> {
-    let result = roster_snapshot_inner(host).await;
+/// Run one IPC command, logging any error once with its
+/// category. Every command wrapper goes through here so the
+/// ipc.error shape exists in exactly one place.
+async fn audited<T>(
+    command: &str,
+    future: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    let result = future.await;
     if let Err(e) = &result {
         audit!(
             error,
             "ipc.error",
-            command = "roster_snapshot",
+            command = command,
             category = audit::error_category(e)
         );
     }
     result
+}
+
+#[tauri::command]
+async fn roster_snapshot(host: tauri::State<'_, Host>) -> Result<RosterDto, String> {
+    audited("roster_snapshot", roster_snapshot_inner(host)).await
 }
 
 async fn roster_snapshot_inner(host: tauri::State<'_, Host>) -> Result<RosterDto, String> {
@@ -801,16 +811,7 @@ async fn add_character(
     name: String,
     url: Option<String>,
 ) -> Result<RosterDto, String> {
-    let result = add_character_inner(app, host, name, url).await;
-    if let Err(e) = &result {
-        audit!(
-            error,
-            "ipc.error",
-            command = "add_character",
-            category = audit::error_category(e)
-        );
-    }
-    result
+    audited("add_character", add_character_inner(app, host, name, url)).await
 }
 
 async fn add_character_inner(
@@ -900,16 +901,7 @@ async fn select_character(
     host: tauri::State<'_, Host>,
     id: String,
 ) -> Result<RosterDto, String> {
-    let result = select_character_inner(app, host, id).await;
-    if let Err(e) = &result {
-        audit!(
-            error,
-            "ipc.error",
-            command = "select_character",
-            category = audit::error_category(e)
-        );
-    }
-    result
+    audited("select_character", select_character_inner(app, host, id)).await
 }
 
 async fn select_character_inner(
@@ -947,16 +939,7 @@ async fn set_character_tier(
     id: String,
     action: String,
 ) -> Result<RosterDto, String> {
-    let result = set_character_tier_inner(app, host, id, action).await;
-    if let Err(e) = &result {
-        audit!(
-            error,
-            "ipc.error",
-            command = "set_character_tier",
-            category = audit::error_category(e)
-        );
-    }
-    result
+    audited("set_character_tier", set_character_tier_inner(app, host, id, action)).await
 }
 
 async fn set_character_tier_inner(
@@ -987,16 +970,7 @@ async fn remove_character(
     host: tauri::State<'_, Host>,
     id: String,
 ) -> Result<RosterDto, String> {
-    let result = remove_character_inner(app, host, id).await;
-    if let Err(e) = &result {
-        audit!(
-            error,
-            "ipc.error",
-            command = "remove_character",
-            category = audit::error_category(e)
-        );
-    }
-    result
+    audited("remove_character", remove_character_inner(app, host, id)).await
 }
 
 async fn remove_character_inner(
@@ -1069,16 +1043,7 @@ async fn rename_character(
     name: String,
     url: Option<String>,
 ) -> Result<RosterDto, String> {
-    let result = rename_character_inner(app, host, id, name, url).await;
-    if let Err(e) = &result {
-        audit!(
-            error,
-            "ipc.error",
-            command = "rename_character",
-            category = audit::error_category(e)
-        );
-    }
-    result
+    audited("rename_character", rename_character_inner(app, host, id, name, url)).await
 }
 
 async fn rename_character_inner(
@@ -1125,70 +1090,9 @@ async fn rename_character_inner(
     Ok(lock(&host)?.dto(Vec::new()))
 }
 
-/// Point a Character panel at its target URL (Gate A item 1).
-/// Persists the URL and navigates the live webview if one exists;
-/// a Discarded Character loads it on next creation.
-#[tauri::command]
-async fn navigate_character(
-    app: tauri::AppHandle,
-    host: tauri::State<'_, Host>,
-    id: String,
-    url: String,
-) -> Result<RosterDto, String> {
-    let result = navigate_character_inner(app, host, id, url).await;
-    if let Err(e) = &result {
-        audit!(
-            error,
-            "ipc.error",
-            command = "navigate_character",
-            category = audit::error_category(e)
-        );
-    }
-    result
-}
-
-async fn navigate_character_inner(
-    app: tauri::AppHandle,
-    host: tauri::State<'_, Host>,
-    id: String,
-    url: String,
-) -> Result<RosterDto, String> {
-    let url = validate_url(&url)?;
-    let (snapshot, has_route) = {
-        let mut state = lock(&host)?;
-        let Some(c) = state.characters.iter_mut().find(|c| c.id == id) else {
-            return Err(format!("unknown character {id}"));
-        };
-        c.url = url.clone();
-        let has_route = c.pool_id.is_some();
-        (roster_file_snapshot(&state), has_route)
-    };
-    audit!(
-        info,
-        "character.navigate",
-        id = id,
-        target = audit::host_path(&url),
-        has_route = has_route
-    );
-    persist_file(&app, &snapshot)?;
-    if has_route {
-        webview_host::navigate_account(&app, &id, &url);
-    }
-    Ok(lock(&host)?.dto(Vec::new()))
-}
-
 #[tauri::command]
 async fn pools_snapshot(host: tauri::State<'_, Host>) -> Result<Vec<PoolDto>, String> {
-    let result = pools_snapshot_inner(host).await;
-    if let Err(e) = &result {
-        audit!(
-            error,
-            "ipc.error",
-            command = "pools_snapshot",
-            category = audit::error_category(e)
-        );
-    }
-    result
+    audited("pools_snapshot", pools_snapshot_inner(host)).await
 }
 
 async fn pools_snapshot_inner(host: tauri::State<'_, Host>) -> Result<Vec<PoolDto>, String> {
@@ -1207,16 +1111,7 @@ async fn import_pool(
     name: String,
     conf_text: String,
 ) -> Result<Vec<PoolDto>, String> {
-    let result = import_pool_inner(app, host, name, conf_text).await;
-    if let Err(e) = &result {
-        audit!(
-            error,
-            "ipc.error",
-            command = "import_pool",
-            category = audit::error_category(e)
-        );
-    }
-    result
+    audited("import_pool", import_pool_inner(app, host, name, conf_text)).await
 }
 
 async fn import_pool_inner(
@@ -1274,16 +1169,7 @@ async fn remove_pool(
     host: tauri::State<'_, Host>,
     pool_id: String,
 ) -> Result<Vec<PoolDto>, String> {
-    let result = remove_pool_inner(app, host, pool_id).await;
-    if let Err(e) = &result {
-        audit!(
-            error,
-            "ipc.error",
-            command = "remove_pool",
-            category = audit::error_category(e)
-        );
-    }
-    result
+    audited("remove_pool", remove_pool_inner(app, host, pool_id)).await
 }
 
 async fn remove_pool_inner(
@@ -1365,16 +1251,7 @@ async fn assign_pool(
     id: String,
     pool_id: Option<String>,
 ) -> Result<RosterDto, String> {
-    let result = assign_pool_inner(app, host, id, pool_id).await;
-    if let Err(e) = &result {
-        audit!(
-            error,
-            "ipc.error",
-            command = "assign_pool",
-            category = audit::error_category(e)
-        );
-    }
-    result
+    audited("assign_pool", assign_pool_inner(app, host, id, pool_id)).await
 }
 
 async fn assign_pool_inner(
@@ -1521,61 +1398,13 @@ fn apply_route(
     }
 }
 
-/// Assign an upstream route to a character (hot-swap behind the
-/// stable endpoint). Route intent is stored in host memory so a
-/// netd restart or an explicit retry re-applies it. A Proton route
-/// that loses the single slot reads standby, never direct.
-#[tauri::command]
-async fn set_route(
-    host: tauri::State<'_, Host>,
-    id: String,
-    route: netd::RouteConfig,
-) -> Result<RosterDto, String> {
-    let result = set_route_inner(host, id, route).await;
-    if let Err(e) = &result {
-        audit!(
-            error,
-            "ipc.error",
-            command = "set_route",
-            category = audit::error_category(e)
-        );
-    }
-    result
-}
-
-async fn set_route_inner(
-    host: tauri::State<'_, Host>,
-    id: String,
-    route: netd::RouteConfig,
-) -> Result<RosterDto, String> {
-    let seq = {
-        let mut state = lock(&host)?;
-        if !state.characters.iter().any(|c| c.id == id) {
-            return Err(format!("unknown character {id}"));
-        }
-        state.routes.insert(id.clone(), route.clone());
-        state.alloc_route_seq(&id)
-    };
-    audit!(info, "route.intent", id = id, kind = route.kind, seq = seq);
-    apply_route(&host, &id, &route, seq)
-}
-
 /// Explicit user retry from the fail-closed alert in the top Page A band: the
 /// only path that re-installs a route after a drop. There is no
 /// silent auto-reconnect. A retry is a fresh intent, so it takes
 /// a new sequence.
 #[tauri::command]
 async fn retry_route(host: tauri::State<'_, Host>, id: String) -> Result<RosterDto, String> {
-    let result = retry_route_inner(host, id).await;
-    if let Err(e) = &result {
-        audit!(
-            error,
-            "ipc.error",
-            command = "retry_route",
-            category = audit::error_category(e)
-        );
-    }
-    result
+    audited("retry_route", retry_route_inner(host, id)).await
 }
 
 async fn retry_route_inner(host: tauri::State<'_, Host>, id: String) -> Result<RosterDto, String> {
@@ -1618,16 +1447,7 @@ async fn set_airspace(
     paper_b: PaperB,
     visible: bool,
 ) -> Result<(), String> {
-    let result = set_airspace_inner(app, host, paper_b, visible).await;
-    if let Err(e) = &result {
-        audit!(
-            error,
-            "ipc.error",
-            command = "set_airspace",
-            category = audit::error_category(e)
-        );
-    }
-    result
+    audited("set_airspace", set_airspace_inner(app, host, paper_b, visible)).await
 }
 
 async fn set_airspace_inner(
@@ -2496,16 +2316,7 @@ async fn update_check(
     app: tauri::AppHandle,
     pending: tauri::State<'_, PendingUpdate>,
 ) -> Result<UpdateCheckDto, String> {
-    let result = update_check_inner(app, pending).await;
-    if let Err(e) = &result {
-        audit!(
-            error,
-            "ipc.error",
-            command = "update_check",
-            category = audit::error_category(e)
-        );
-    }
-    result
+    audited("update_check", update_check_inner(app, pending)).await
 }
 
 async fn update_check_inner(
@@ -2546,16 +2357,7 @@ async fn update_download(
     app: tauri::AppHandle,
     pending: tauri::State<'_, PendingUpdate>,
 ) -> Result<(), String> {
-    let result = update_download_inner(app, pending).await;
-    if let Err(e) = &result {
-        audit!(
-            error,
-            "ipc.error",
-            command = "update_download",
-            category = audit::error_category(e)
-        );
-    }
-    result
+    audited("update_download", update_download_inner(app, pending)).await
 }
 
 async fn update_download_inner(
@@ -2614,16 +2416,7 @@ async fn update_restart(app: tauri::AppHandle) {
 /// outside the Character session and route. Only http/https.
 #[tauri::command]
 async fn open_external(url: String) -> Result<(), String> {
-    let result = open_external_inner(url).await;
-    if let Err(e) = &result {
-        audit!(
-            error,
-            "ipc.error",
-            command = "open_external",
-            category = audit::error_category(e)
-        );
-    }
-    result
+    audited("open_external", open_external_inner(url)).await
 }
 
 async fn open_external_inner(url: String) -> Result<(), String> {
@@ -2641,16 +2434,7 @@ async fn open_external_inner(url: String) -> Result<(), String> {
 /// download failure reads as offline to the UI copy.
 #[tauri::command]
 async fn install_runtime() -> Result<(), String> {
-    let result = install_runtime_inner().await;
-    if let Err(e) = &result {
-        audit!(
-            error,
-            "ipc.error",
-            command = "install_runtime",
-            category = audit::error_category(e)
-        );
-    }
-    result
+    audited("install_runtime", install_runtime_inner()).await
 }
 
 async fn install_runtime_inner() -> Result<(), String> {
@@ -2957,12 +2741,10 @@ fn main() {
             set_character_tier,
             remove_character,
             rename_character,
-            navigate_character,
             pools_snapshot,
             import_pool,
             remove_pool,
             assign_pool,
-            set_route,
             retry_route,
             update_check,
             update_download,
