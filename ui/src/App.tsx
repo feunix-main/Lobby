@@ -1548,9 +1548,7 @@ export function App() {
                       const url = edge.url;
                       setEdge(null);
                       if (inTauri && isHttpUrl(url)) {
-                        void invoke("open_external", { url }).catch(
-                          () => {},
-                        );
+                        void invoke("open_external", { url }).catch(() => {});
                       }
                     }}
                     onCopy={() => {
