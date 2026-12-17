@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { UpdateRow, type UpdateState } from "./edge";
+import { UpdateRow } from "./edge";
+import type { UpdateState } from "./update";
 
 /**
  * PR3 chrome views: Settings / Pools / Logs full-area tabs and

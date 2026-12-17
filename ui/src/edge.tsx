@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import type { UpdateState } from "./update";
 
 /**
  * PR5 edge states (EDGE-STATES.md sections 1-9 plus addendum
@@ -368,14 +369,10 @@ export function ExternalLinkView({
 }
 
 /** Section 6: updater states on one calm chrome surface.
- * Minisign verification failure never offers install-anyway,
- * and restart is never automatic. */
-export type UpdateState =
-  | { kind: "idle" }
-  | { kind: "available"; version: string }
-  | { kind: "downloading"; version: string; percent: number | null }
-  | { kind: "failed" }
-  | { kind: "ready"; version: string; closing: string[] };
+ * Every click answers visibly: checking, then up to date,
+ * available, or could-not-check. Minisign verification
+ * failure never offers install-anyway, and restart is
+ * never automatic. */
 
 export function UpdateRow({
   state,
@@ -398,6 +395,37 @@ export function UpdateRow({
         <div className="flex items-center justify-between gap-4">
           <span className="text-ink2">Lobby updates</span>
           <Secondary onClick={onCheck}>Check for updates</Secondary>
+        </div>
+      ) : null}
+      {state.kind === "checking" ? (
+        <div className="flex items-center justify-between gap-4">
+          <span className="text-ink2">Checking for updates…</span>
+          <Secondary onClick={onCheck} disabled>
+            Checking…
+          </Secondary>
+        </div>
+      ) : null}
+      {state.kind === "upToDate" ? (
+        <div className="flex flex-wrap items-center gap-3">
+          <span className="flex-1 text-ink1">
+            Lobby is up to date · {state.version}
+          </span>
+          <Secondary onClick={onCheck}>Check again</Secondary>
+        </div>
+      ) : null}
+      {state.kind === "checkFailed" ? (
+        <div className="flex flex-wrap items-center gap-3">
+          <span
+            className="flex flex-1 items-center gap-2 text-crimson"
+            role="alert"
+          >
+            <span
+              className="inline-block h-[5px] w-[5px] shrink-0 rotate-45 bg-crimson"
+              aria-hidden="true"
+            />
+            Could not check for updates.
+          </span>
+          <Secondary onClick={onRetry}>Try again</Secondary>
         </div>
       ) : null}
       {state.kind === "available" ? (
