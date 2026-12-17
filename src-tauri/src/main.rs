@@ -1765,11 +1765,33 @@ fn probe_quota(app: &tauri::AppHandle, id: &str) {
     };
 }
 
-/// Ask the page, then poll the result variable it leaves behind
-/// (script evaluation does not await promises). Bounded: about
-/// thirty seconds of two-second polls, then the reading stays
-/// whatever it was and the timeout category is recorded.
+/// Ask the page, retrying within seconds while the answer is
+/// only "not ready yet" (panel still navigating, runtime still
+/// loading, earlier probe running). A script evaluated on the
+/// pre-navigation page cannot survive navigation, so the host
+/// must ask again instead of recording a failure that would
+/// throttle quota for minutes. Bounded: no retry starts after
+/// about fifty seconds, then the last report stands.
 fn run_quota_probe(app: &tauri::AppHandle, id: &str) -> quota::ProbeReport {
+    let started = std::time::Instant::now();
+    loop {
+        let report = run_quota_probe_once(app, id);
+        let retry = report.reading.is_none()
+            && report.error.is_some_and(quota::retryable_soon)
+            && started.elapsed() < std::time::Duration::from_secs(50);
+        if !retry {
+            return report;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(5));
+    }
+}
+
+/// One ask: evaluate the probe, then poll the result variable
+/// it leaves behind (script evaluation does not await
+/// promises). Bounded: about forty seconds of two-second
+/// polls, covering the in-page readiness wait plus the scan,
+/// then the timeout category is recorded.
+fn run_quota_probe_once(app: &tauri::AppHandle, id: &str) -> quota::ProbeReport {
     let Some(started) = webview_host::eval_account(app, id, quota::QUOTA_PROBE_SCRIPT) else {
         return quota::ProbeReport::failed("eval-failed");
     };
@@ -1778,7 +1800,7 @@ fn run_quota_probe(app: &tauri::AppHandle, id: &str) -> quota::ProbeReport {
         let category = quota::error_category(started.as_deref().unwrap_or("eval-failed"));
         return quota::ProbeReport::failed(category);
     }
-    for _ in 0..15 {
+    for _ in 0..20 {
         std::thread::sleep(std::time::Duration::from_secs(2));
         let Some(raw) = webview_host::eval_account(app, id, quota::QUOTA_RESULT_SCRIPT) else {
             continue;

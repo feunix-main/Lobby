@@ -112,6 +112,18 @@ pub fn error_label(category: &str) -> &'static str {
     }
 }
 
+/// Categories that only mean "the page was not ready yet": the
+/// panel had not navigated to muse.ai (origin), the page
+/// runtime was still its pre-load queue (runtime-missing), or
+/// an earlier probe is still running (busy). The host retries
+/// these within seconds instead of recording a failure that
+/// throttles the next probe for minutes: on Feunix's laptop
+/// both startup and select probes fired before the page was
+/// ready and the sidebar stayed a dash.
+pub fn retryable_soon(category: &str) -> bool {
+    matches!(category, "origin" | "runtime-missing" | "busy")
+}
+
 /// Attempt kind for a finished probe, from its error category.
 pub fn attempt_kind(error: Option<&str>) -> AttemptKind {
     match error {
@@ -369,7 +381,10 @@ pub fn parse_probe_payload(payload: &serde_json::Value, now_ms: u64) -> ProbeRep
 ///    is hardcoded: everything is discovered from the page in
 ///    this session and cached on the page only.
 ///
-/// Responses are inspected recursively for usage fields. The
+/// The probe first waits (bounded) for the page runtime to
+/// finish loading: before that, its global is only a queue
+/// and asking it runs nothing. Responses are inspected
+/// recursively for usage fields. The
 /// result left on `window.__lobbyQuotaResult` carries only the
 /// usage summary, an error category, and diagnostic counts,
 /// never page content. The script returns immediately and
@@ -476,10 +491,27 @@ pub const QUOTA_PROBE_SCRIPT: &str = r#"
     if (matches.length === 0) return null;
     return Number(matches[matches.length - 1][1]);
   };
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  // Before the page runtime finishes loading, TURBOPACK is
+  // still a plain array queue: it has push, but pushing an
+  // init callback into it runs nothing. Only the loaded
+  // runtime is a non-array object whose push executes, so
+  // wait for that shape (bounded) instead of failing at once.
+  const waitRuntime = async () => {
+    for (let attempt = 0; attempt < 60; attempt += 1) {
+      const runtime = globalThis.TURBOPACK;
+      if (runtime && !Array.isArray(runtime) &&
+          typeof runtime.push === "function") {
+        return runtime;
+      }
+      await sleep(250);
+    }
+    return null;
+  };
   (async () => {
     try {
-      const runtime = globalThis.TURBOPACK;
-      if (!runtime || typeof runtime.push !== "function") {
+      const runtime = await waitRuntime();
+      if (!runtime) {
         done({ ok: false, error: "runtime-missing" });
         return;
       }
@@ -490,6 +522,10 @@ pub const QUOTA_PROBE_SCRIPT: &str = r#"
         runtime.push(["__lobby_quota_run__", {
           otherChunks: [], runtimeModuleIds: [999999992]
         }]);
+        for (let attempt = 0; attempt < 20 && !window.__lobbyRuntime;
+             attempt += 1) {
+          await sleep(100);
+        }
       }
       const ctx = window.__lobbyRuntime;
       if (!ctx) { done({ ok: false, error: "runtime-missing" }); return; }
@@ -744,6 +780,27 @@ mod tests {
     }
 
     #[test]
+    fn only_not_ready_categories_retry_soon() {
+        // Feunix's 0.2.4 log: startup probe runtime-missing,
+        // select probe origin, both before the page was ready.
+        for category in ["origin", "runtime-missing", "busy"] {
+            assert!(retryable_soon(category), "{category}");
+        }
+        for category in [
+            "auth-required",
+            "checkpoint",
+            "usage-missing",
+            "action-missing",
+            "timeout",
+            "network",
+            "script-error",
+            "eval-failed",
+        ] {
+            assert!(!retryable_soon(category), "{category}");
+        }
+    }
+
+    #[test]
     fn probe_report_carries_diag_and_category() {
         let report = parse_probe_payload(
             &payload(
@@ -774,6 +831,11 @@ mod tests {
         // The dash on Feunix's laptop came from a probe with only
         // the callServer path; these assertions keep every path.
         for needle in [
+            // Readiness wait: the pre-load queue is an array and
+            // must never be mistaken for the loaded runtime.
+            "waitRuntime",
+            "!Array.isArray(runtime)",
+            "await sleep(250)",
             "Array.isArray(runtime)",
             "chunksScanned",
             "preloadModule",
