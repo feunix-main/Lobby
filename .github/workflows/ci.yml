@@ -171,6 +171,11 @@ jobs:
           grep -q "latest.json" .github/workflows/release.yml
           ! grep -q "TAURI_SIGNING" .github/workflows/ci.yml
           grep -q "panel loaded" src-tauri/src/webview_host.rs
+          # Sidebar quota (Feunix 2026-12-17): read inside the
+          # account page only, throttled, unknown stays honest.
+          grep -q "QUOTA_INTERVAL_MS" src-tauri/src/quota.rs
+          grep -q "Quota —" ui/src/App.tsx
+          grep -q "quotaLabel" ui/src/App.tsx
           ! grep -q "POOL_SEED" ui/src/chrome.tsx
           ! grep -rnE "Batal|Pembaruan|Ekspor|Mengunduh|Coba lagi|Pindah slot" ui/src
       - name: lobby-core tests + clippy
@@ -229,6 +234,8 @@ jobs:
           pnpm run build
       - name: clippy (all targets)
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: quota unit tests
+        run: "cargo test -p lobby quota::"
       - name: build NSIS (WebView2 downloadBootstrapper)
         shell: pwsh
         working-directory: src-tauri

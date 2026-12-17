@@ -61,6 +61,14 @@ interface Character {
   pool_id?: string | null;
   pool_name?: string | null;
   url?: string;
+  /** Sidebar quota, last known reading. Percent left is null
+   * when unknown or unlimited; quota_status tells them apart,
+   * quota_fetched_at_ms keeps staleness honest. */
+  quota_percent_left?: number | null;
+  quota_status?: string | null;
+  quota_reset_at_ms?: number | null;
+  quota_plan?: string | null;
+  quota_fetched_at_ms?: number | null;
   last_used: number;
 }
 
@@ -86,6 +94,10 @@ const PREVIEW_SEED: Character[] = [
     ram_bytes: 412 * 1024 * 1024,
     latency_ms: null,
     routing: "standby",
+    quota_percent_left: 59,
+    quota_status: "NORMAL",
+    quota_plan: "Plus",
+    quota_fetched_at_ms: Date.now() - 5 * 60 * 1000,
     last_used: 5,
   },
   {
@@ -95,6 +107,9 @@ const PREVIEW_SEED: Character[] = [
     ram_bytes: 188 * 1024 * 1024,
     latency_ms: null,
     routing: "standby",
+    quota_percent_left: 82,
+    quota_status: "NORMAL",
+    quota_fetched_at_ms: Date.now() - 2 * 60 * 60 * 1000,
     last_used: 4,
   },
   {
@@ -113,6 +128,9 @@ const PREVIEW_SEED: Character[] = [
     ram_bytes: 231 * 1024 * 1024,
     latency_ms: null,
     routing: "standby",
+    quota_percent_left: 23,
+    quota_status: "NORMAL",
+    quota_fetched_at_ms: Date.now() - 26 * 60 * 60 * 1000,
     last_used: 2,
   },
   {
@@ -158,7 +176,12 @@ function mergeRows(
       existing.route_kind === incoming.route_kind &&
       existing.pool_id === incoming.pool_id &&
       existing.pool_name === incoming.pool_name &&
-      existing.url === incoming.url
+      existing.url === incoming.url &&
+      existing.quota_percent_left === incoming.quota_percent_left &&
+      existing.quota_status === incoming.quota_status &&
+      existing.quota_reset_at_ms === incoming.quota_reset_at_ms &&
+      existing.quota_plan === incoming.quota_plan &&
+      existing.quota_fetched_at_ms === incoming.quota_fetched_at_ms
     ) {
       return existing;
     }
@@ -270,6 +293,53 @@ function routingLabel(character: Character): string {
               : "Proton Standby";
 }
 
+/** Sidebar meta is quota (Feunix decision 2026-12-17): the
+ * bottom Page A band already carries the active Character's
+ * tier and route, so the sidebar shows what is left per
+ * Character instead of repeating it. Unknown reads as an em
+ * dash, stale readings carry their age, never a fake number.
+ * Non-active tiers stay as a text label after the quota. */
+function quotaLabel(character: Character): string {
+  const { quota_percent_left, quota_status, quota_fetched_at_ms } = character;
+  let label: string;
+  if (quota_status?.toUpperCase() === "UNLIMITED") {
+    label = "Quota unlimited";
+  } else if (quota_percent_left === null || quota_percent_left === undefined) {
+    label = "Quota —";
+  } else {
+    label = `Quota ${quota_percent_left}% left`;
+  }
+  if (quota_fetched_at_ms) {
+    const ageMs = Date.now() - quota_fetched_at_ms;
+    if (ageMs >= 30 * 60 * 1000) {
+      const hours = Math.floor(ageMs / (60 * 60 * 1000));
+      label +=
+        hours >= 24
+          ? ` · ${Math.floor(hours / 24)}d ago`
+          : ` · ${Math.max(hours, 1)}h ago`;
+    }
+  }
+  return character.tier === "Active" ? label : `${label} · ${character.tier}`;
+}
+
+/** Hover detail for the quota line: plan, reset time, and when
+ * the reading was taken. */
+function quotaTitle(character: Character): string | undefined {
+  const parts: string[] = [];
+  if (character.quota_plan) parts.push(`${character.quota_plan} plan`);
+  if (character.quota_reset_at_ms) {
+    parts.push(
+      `Quota resets ${new Date(character.quota_reset_at_ms).toLocaleString()}`,
+    );
+  }
+  if (character.quota_fetched_at_ms) {
+    parts.push(
+      `Read ${new Date(character.quota_fetched_at_ms).toLocaleString()}`,
+    );
+  }
+  return parts.length > 0 ? parts.join(" · ") : undefined;
+}
+
 const CharacterRow = memo(function CharacterRow({
   character,
   waking,
@@ -280,7 +350,7 @@ const CharacterRow = memo(function CharacterRow({
   onAction,
 }: RowProps) {
   const { id, name, tier, ram_bytes } = character;
-  const meta = waking ? "Opening…" : `${tier} · ${routingLabel(character)}`;
+  const meta = waking ? "Opening…" : quotaLabel(character);
   const diamond =
     tier === "Active"
       ? "bg-emerald border-emerald"
@@ -332,12 +402,16 @@ const CharacterRow = memo(function CharacterRow({
             />
             <span className="truncate">{name}</span>
           </span>
-          {/* Meta is the second line: it runs under the RAM readout
-              (which sits on the name line) so the full two-axis
-              label reads without truncation for every tier. */}
+          {/* Meta is the second line: quota per Character, running
+              under the RAM readout (which sits on the name line)
+              across the full inner sidebar width, so truncation
+              only happens at the sidebar's right edge and the
+              non-active tier label stays whole. Reset and plan
+              detail live in the hover title. */}
           <span
             className="block truncate pl-[11px] text-[10px] tracking-[-0.01em] text-ink4"
-            style={{ width: "calc(100% + 32px)" }}
+            style={{ width: "calc(100% + 60px)" }}
+            title={waking ? undefined : quotaTitle(character)}
           >
             {meta}
           </span>

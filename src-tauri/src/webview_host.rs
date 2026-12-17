@@ -169,6 +169,22 @@ pub fn close_account_webview(app: &AppHandle, id: &str) -> tauri::Result<()> {
     Ok(())
 }
 
+/// Evaluate a script inside a live account webview and return
+/// its JSON-encoded result. Blocking with a timeout: callers run
+/// on a background thread and never hold the Host lock, so a
+/// wedged page degrades to None instead of stalling the shell.
+/// Used only by the quota probe, which polls a result variable
+/// the probe script leaves on the page.
+pub fn eval_account(app: &AppHandle, id: &str, script: &str) -> Option<String> {
+    let wv = app.get_webview(&account_label(id))?;
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    wv.eval_with_callback(script.to_string(), move |result| {
+        let _ = tx.send(result);
+    })
+    .ok()?;
+    rx.recv_timeout(std::time::Duration::from_secs(5)).ok()
+}
+
 /// Navigate a live account webview to its target URL. No-op when
 /// the Character is Discarded (creation loads the URL then).
 pub fn navigate_account(app: &AppHandle, id: &str, url: &str) {

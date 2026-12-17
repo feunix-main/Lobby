@@ -9,6 +9,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod netd;
+mod quota;
 mod webview_host;
 
 use lobby_core::{
@@ -39,6 +40,11 @@ struct Character {
     /// muse.ai for roster files written before Gate A.
     #[serde(default = "default_url")]
     url: String,
+    /// Last known quota reading, persisted with the roster so
+    /// Discarded Characters still show it with its age. Only
+    /// percent/status/reset/plan/timestamp, never credentials.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    quota: Option<quota::QuotaReading>,
 }
 
 fn default_url() -> String {
@@ -104,6 +110,14 @@ struct CharacterDto {
     pool_id: Option<String>,
     pool_name: Option<String>,
     url: String,
+    /// Sidebar quota: percent remaining (null = unknown or
+    /// unlimited, told apart by quota_status), reset time, plan,
+    /// and when the reading was taken so staleness stays honest.
+    quota_percent_left: Option<u8>,
+    quota_status: Option<String>,
+    quota_reset_at_ms: Option<u64>,
+    quota_plan: Option<String>,
+    quota_fetched_at_ms: Option<u64>,
 }
 
 #[derive(serde::Serialize, Clone)]
@@ -143,6 +157,11 @@ struct HostState {
     routing: std::collections::HashMap<String, (String, Option<u32>)>,
     netd: Option<Arc<netd::NetdClient>>,
     pools: Vec<Pool>,
+    /// Last quota probe attempt per Character (memory only):
+    /// failures throttle exactly like successes.
+    quota_attempts: std::collections::HashMap<String, u64>,
+    /// Characters with a quota probe in flight right now.
+    quota_inflight: std::collections::HashSet<String>,
     /// Profile dirs whose deletion is still owed (locked at remove
     /// time); retried on startup so a removed session can never be
     /// inherited. Persisted in roster.json.
@@ -206,6 +225,11 @@ impl HostState {
                             .map(|p| p.name.clone())
                     }),
                     url: c.url.clone(),
+                    quota_percent_left: c.quota.as_ref().and_then(|q| q.percent_left),
+                    quota_status: c.quota.as_ref().and_then(|q| q.status.clone()),
+                    quota_reset_at_ms: c.quota.as_ref().and_then(|q| q.reset_at_ms),
+                    quota_plan: c.quota.as_ref().and_then(|q| q.plan.clone()),
+                    quota_fetched_at_ms: c.quota.as_ref().map(|q| q.fetched_at_ms),
                 })
                 .collect(),
             notices,
@@ -694,6 +718,7 @@ async fn add_character(
             port,
             pool_id: None,
             url,
+            quota: None,
         });
         let token = netd::generate_token();
         state.tokens.insert(id.clone(), token.clone());
@@ -744,6 +769,13 @@ async fn select_character(
         plan_transitions(&state, &transitions)
     };
     let notices = apply_plan(&app, &plan)?;
+    // Activation refreshes stale quota once; the throttle inside
+    // probe_quota makes a fresh reading a no-op.
+    {
+        let app = app.clone();
+        let id = id.clone();
+        std::thread::spawn(move || probe_quota(&app, &id));
+    }
     Ok(lock(&host)?.dto(notices))
 }
 
@@ -789,6 +821,8 @@ async fn remove_character(
         state.routes.remove(&id);
         state.route_seqs.remove(&id);
         state.routing.remove(&id);
+        state.quota_attempts.remove(&id);
+        state.quota_inflight.remove(&id);
         (state.netd.clone(), plan_transitions(&state, &transitions))
     };
     // RPC, WebView2 close, and the profile-delete retry loop all
@@ -1337,6 +1371,124 @@ fn clamp_window_inner(window: &tauri::Window, trigger: ClampTrigger) {
 /// per-character PrivateUsage, and emit readings the UI applies
 /// in-place. Runs off the UI thread; COM reads hop through
 /// with_webview with a timeout inside the adapter.
+/// One quota probe for one Character, on a background thread
+/// with no Host lock held while the page is asked. Claims the
+/// Character first (tier live, muse.ai target, throttle due,
+/// not already in flight); every failure path simply keeps the
+/// last known reading and lets the attempt timestamp throttle
+/// the next try. The panel is never navigated or blocked.
+fn probe_quota(app: &tauri::AppHandle, id: &str) {
+    let host = app.state::<Host>();
+    {
+        let Ok(mut state) = host.0.lock() else { return };
+        let Some(character) = state.characters.iter().find(|c| c.id == id) else {
+            return;
+        };
+        let live = matches!(state.roster.tier_of(id), Some(Tier::Active | Tier::Warm));
+        let on_muse = character
+            .url
+            .parse::<tauri::Url>()
+            .is_ok_and(|u| u.host_str() == Some("muse.ai"));
+        let due = quota::quota_due(
+            character.quota.as_ref().map(|q| q.fetched_at_ms),
+            state.quota_attempts.get(id).copied(),
+            now_ms(),
+        );
+        if !live || !on_muse || !due || state.quota_inflight.contains(id) {
+            return;
+        }
+        state.quota_inflight.insert(id.to_string());
+        state.quota_attempts.insert(id.to_string(), now_ms());
+    }
+    let reading = run_quota_probe(app, id);
+    let snapshot = {
+        let Ok(mut state) = host.0.lock() else { return };
+        state.quota_inflight.remove(id);
+        match reading {
+            Some(reading) => {
+                if let Some(character) = state.characters.iter_mut().find(|c| c.id == id) {
+                    character.quota = Some(reading);
+                    Some(roster_file_snapshot(&state))
+                } else {
+                    None
+                }
+            }
+            None => None,
+        }
+    };
+    if let Some(snapshot) = snapshot {
+        if let Err(e) = persist_file(app, &snapshot) {
+            eprintln!("lobby: quota persist failed {id}: {e}");
+        }
+        if let Ok(state) = host.0.lock() {
+            let _ = app.emit("roster", state.dto(Vec::new()));
+        }
+    }
+}
+
+/// Ask the page, then poll the result variable it leaves behind
+/// (script evaluation does not await promises). Bounded: about
+/// thirty seconds of two-second polls, then the reading stays
+/// whatever it was.
+fn run_quota_probe(app: &tauri::AppHandle, id: &str) -> Option<quota::QuotaReading> {
+    let started = webview_host::eval_account(app, id, quota::QUOTA_PROBE_SCRIPT)?;
+    let started: Option<String> = serde_json::from_str(&started).ok()?;
+    if started.as_deref() != Some("started") {
+        eprintln!("lobby: quota probe not started {id}");
+        return None;
+    }
+    for _ in 0..15 {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let Some(raw) = webview_host::eval_account(app, id, quota::QUOTA_RESULT_SCRIPT) else {
+            continue;
+        };
+        let inner: Option<String> = match serde_json::from_str(&raw) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let Some(inner) = inner else { continue };
+        let payload: serde_json::Value = match serde_json::from_str(&inner) {
+            Ok(v) => v,
+            Err(_) => return None,
+        };
+        let reading = quota::parse_quota_payload(&payload, now_ms());
+        eprintln!(
+            "lobby: quota probe {id} {}",
+            if reading.is_some() {
+                "ok"
+            } else {
+                "no reading"
+            }
+        );
+        return reading;
+    }
+    eprintln!("lobby: quota probe timed out {id}");
+    None
+}
+
+/// Quota refresh cadence: check once a minute which live
+/// Characters are due; the per-Character quarter-hour throttle
+/// inside probe_quota decides who actually gets asked. A
+/// Discarded or Suspended Character is never woken for quota.
+fn spawn_quota(app: tauri::AppHandle) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+        let ids: Vec<String> = {
+            let host = app.state::<Host>();
+            let Ok(state) = host.0.lock() else { continue };
+            state
+                .characters
+                .iter()
+                .filter(|c| matches!(state.roster.tier_of(&c.id), Some(Tier::Active | Tier::Warm)))
+                .map(|c| c.id.clone())
+                .collect()
+        };
+        for id in ids {
+            probe_quota(&app, &id);
+        }
+    });
+}
+
 fn spawn_telemetry(app: tauri::AppHandle) {
     std::thread::spawn(move || loop {
         std::thread::sleep(TELEMETRY_INTERVAL);
@@ -1995,6 +2147,8 @@ fn main() {
                 routing,
                 netd: netd_client,
                 pools,
+                quota_attempts: std::collections::HashMap::new(),
+                quota_inflight: std::collections::HashSet::new(),
                 pending_deletes,
             };
             if let Err(e) = persist_file(&handle, &roster_file_snapshot(&state)) {
@@ -2016,6 +2170,7 @@ fn main() {
                 });
             }
             spawn_telemetry(handle.clone());
+            spawn_quota(handle.clone());
             spawn_selftest(handle);
             Ok(())
         })
