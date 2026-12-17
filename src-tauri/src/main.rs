@@ -726,12 +726,20 @@ fn allocate_port(characters: &[Character]) -> u16 {
 /// restart; `retry_ms` covers Windows TIME_WAIT drain on the pinned
 /// port after a crash. Returns per-account routing states; accounts
 /// that fail to open read fail_closed, never direct.
+///
+/// `intent` is consulted immediately before each set_route: the
+/// snapshot in `routes` may be stale by then (open_account can
+/// retry for up to 30 seconds per Character), and applying it
+/// would resurrect the old route on the new daemon, possibly
+/// Direct, for as long as the remaining sync takes. The current
+/// intent, or a closed route, is applied instead (residual b).
 fn sync_netd(
     client: &netd::NetdClient,
     characters: &[Character],
     tokens: &std::collections::HashMap<String, String>,
     routes: &std::collections::HashMap<String, (netd::RouteConfig, u64)>,
     retry_ms: u32,
+    intent: &dyn Fn(&str) -> Option<(netd::RouteConfig, u64)>,
 ) -> std::collections::HashMap<String, (String, Option<u32>)> {
     let mut routing = std::collections::HashMap::new();
     for c in characters {
@@ -739,14 +747,11 @@ fn sync_netd(
         let opened = client.open_account(&c.id, c.port, &token, retry_ms);
         match opened {
             Ok(()) => {
-                // Route + sequence were snapshotted together under
-                // the Host lock; a user change after the snapshot
-                // carries a newer sequence and wins in netd even
-                // if this re-apply lands after it.
-                let (route, seq) = routes
+                let snapshot = routes
                     .get(&c.id)
                     .cloned()
                     .unwrap_or_else(|| (netd::RouteConfig::closed(), 0));
+                let (route, seq) = netd::respawn_route(snapshot, intent(&c.id));
                 match client.set_route(&c.id, &route, seq) {
                     Ok(state) => {
                         routing.insert(c.id.clone(), (state, None));
@@ -2029,16 +2034,90 @@ fn poll_netd(app: &tauri::AppHandle) {
     match netd::NetdClient::spawn() {
         Ok(client) => {
             audit!(info, "netd.spawn", result = "ok", restart = true);
-            let routing = sync_netd(&client, &characters, &tokens, &routes, 30_000);
-            // Residual (b): intent recorded during the respawn
-            // was sent to the dead client and failed there, while
-            // sync applied the snapshot (possibly old Direct).
-            // Never merge a stale snapshot entry over a newer
-            // intent: re-apply the current intent to the new
-            // daemon instead, so the old route cannot resurrect.
+            // Residual (b): install the new client before syncing,
+            // so intent recorded during the respawn reaches the
+            // new daemon with its newer sequence and netd's stale
+            // sequence guard drops any snapshot set_route that
+            // lands after it. Combined with the per-Character
+            // intent check inside sync_netd, a stale snapshot
+            // route (possibly old Direct) never goes live on the
+            // new daemon, not even briefly.
+            if let Ok(mut state) = host.0.lock() {
+                state.netd = Some(client.clone());
+            }
+            let intent = |id: &str| {
+                let state = host.0.lock().ok()?;
+                if !state.characters.iter().any(|c| c.id == id) {
+                    return None;
+                }
+                let route = state
+                    .routes
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_else(netd::RouteConfig::closed);
+                let seq = state.route_seqs.get(id).copied().unwrap_or(0);
+                Some((route, seq))
+            };
+            let mut routes = routes;
+            let mut routing = sync_netd(&client, &characters, &tokens, &routes, 30_000, &intent);
+            // A Character added during the respawn is in neither
+            // the snapshot nor the sync result: sweep until every
+            // Character existing now has been opened on the new
+            // daemon (bounded; each round covers the previous
+            // round's additions).
+            for _ in 0..4 {
+                let missing: Vec<Character> = {
+                    let Ok(mut state) = host.0.lock() else { break };
+                    let synced: std::collections::HashSet<String> =
+                        routes.keys().cloned().collect();
+                    let ids = netd::respawn_missing(
+                        state.characters.iter().map(|c| c.id.as_str()),
+                        &synced,
+                    );
+                    if ids.is_empty() {
+                        break;
+                    }
+                    for id in &ids {
+                        let route = state
+                            .routes
+                            .get(id)
+                            .cloned()
+                            .unwrap_or_else(netd::RouteConfig::closed);
+                        let seq = state.alloc_route_seq(id);
+                        routes.insert(id.clone(), (route, seq));
+                    }
+                    state
+                        .characters
+                        .iter()
+                        .filter(|c| ids.contains(&c.id))
+                        .cloned()
+                        .collect()
+                };
+                if missing.is_empty() {
+                    break;
+                }
+                let missing_tokens: std::collections::HashMap<String, String> = {
+                    let Ok(state) = host.0.lock() else { break };
+                    missing
+                        .iter()
+                        .filter_map(|c| state.tokens.get(&c.id).map(|t| (c.id.clone(), t.clone())))
+                        .collect()
+                };
+                audit!(info, "netd.respawn_sweep", characters = missing.len());
+                routing.extend(sync_netd(
+                    &client,
+                    &missing,
+                    &missing_tokens,
+                    &routes,
+                    30_000,
+                    &intent,
+                ));
+            }
+            // Intent that changed after its Character synced (or
+            // whose apply raced the sync) is re-applied once here;
+            // the snapshot entry is never merged over it.
             let mut changed: Vec<(String, netd::RouteConfig, u64)> = Vec::new();
             if let Ok(mut state) = host.0.lock() {
-                state.netd = Some(client);
                 for (id, entry) in routing {
                     if !state.characters.iter().any(|c| c.id == id) {
                         continue;
@@ -2710,7 +2789,14 @@ fn main() {
             let (netd_client, routing) = match netd::NetdClient::spawn() {
                 Ok(client) => {
                     audit!(info, "netd.spawn", result = "ok", restart = false);
-                    let routing = sync_netd(&client, &characters, &tokens, &sync_routes, 0);
+                    let routing = sync_netd(
+                        &client,
+                        &characters,
+                        &tokens,
+                        &sync_routes,
+                        0,
+                        &|id| sync_routes.get(id).cloned(),
+                    );
                     (Some(client), routing)
                 }
                 Err(e) => {
