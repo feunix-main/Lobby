@@ -1260,7 +1260,7 @@ async fn assign_pool_inner(
     id: String,
     pool_id: Option<String>,
 ) -> Result<RosterDto, String> {
-    let (route, seq, snapshot, target_url, pool_name) = {
+    let (route, seq, snapshot, target_url, pool_name, prev_pool_id) = {
         let mut state = lock(&host)?;
         let pool_name = pool_id.as_ref().and_then(|pid| {
             if pid == "direct" {
@@ -1293,6 +1293,7 @@ async fn assign_pool_inner(
         let Some(c) = state.characters.iter_mut().find(|c| c.id == id) else {
             return Err(format!("unknown character {id}"));
         };
+        let prev_pool_id = c.pool_id.clone();
         c.pool_id = pool_id.clone();
         let target_url = c.url.clone();
         state.routes.insert(id.clone(), route.clone());
@@ -1303,9 +1304,37 @@ async fn assign_pool_inner(
             roster_file_snapshot(&state),
             target_url,
             pool_name,
+            prev_pool_id,
         )
     };
-    persist_file(&app, &snapshot)?;
+    if let Err(e) = persist_file(&app, &snapshot) {
+        // Residual (a): a persist failure must never leave the
+        // previous route (possibly Direct) live while the user
+        // believes the assignment failed safe. Fail-close the
+        // endpoint with a fresh sequence, revert the in-memory
+        // pool to what is on disk, and surface the error.
+        let closed_seq = {
+            let mut state = lock(&host)?;
+            if let Some(c) = state.characters.iter_mut().find(|c| c.id == id) {
+                c.pool_id = prev_pool_id;
+            }
+            state
+                .routes
+                .insert(id.clone(), netd::RouteConfig::closed());
+            state.alloc_route_seq(&id)
+        };
+        audit!(
+            warn,
+            "pool.assign_persist_failed",
+            id = id,
+            category = audit::error_category(&e)
+        );
+        let _ = apply_route(&host, &id, &netd::RouteConfig::closed(), closed_seq);
+        return Err(e);
+    }
+    // Log success only after netd accepts the intent: a rejected
+    // route fail-closes in netd and errors here, never "assigned".
+    let dto = apply_route(&host, &id, &route, seq)?;
     audit!(
         info,
         "pool.assign",
@@ -1314,7 +1343,6 @@ async fn assign_pool_inner(
         pool = pool_name.as_deref().unwrap_or("-"),
         seq = seq
     );
-    let dto = apply_route(&host, &id, &route, seq)?;
     // Explicit assign is the moment traffic may start: load
     // the panel through the new route instead of leaving the
     // blank (or earlier error) page in place. A closed route
@@ -1388,8 +1416,14 @@ fn apply_route(
             );
             // A stale intent failing is not the user's current
             // route failing; only surface the newest one's error.
-            let state = lock(host)?;
+            // The newest rejection fail-closed in netd (previous
+            // route cut), so the readout must say fail_closed,
+            // never keep showing the previous route as live.
+            let mut state = lock(host)?;
             if is_latest(&state) {
+                state
+                    .routing
+                    .insert(id.to_string(), ("fail_closed".to_string(), None));
                 Err(e)
             } else {
                 Ok(state.dto(Vec::new()))
@@ -1996,16 +2030,32 @@ fn poll_netd(app: &tauri::AppHandle) {
         Ok(client) => {
             audit!(info, "netd.spawn", result = "ok", restart = true);
             let routing = sync_netd(&client, &characters, &tokens, &routes, 30_000);
+            // Residual (b): intent recorded during the respawn
+            // was sent to the dead client and failed there, while
+            // sync applied the snapshot (possibly old Direct).
+            // Never merge a stale snapshot entry over a newer
+            // intent: re-apply the current intent to the new
+            // daemon instead, so the old route cannot resurrect.
+            let mut changed: Vec<(String, netd::RouteConfig, u64)> = Vec::new();
             if let Ok(mut state) = host.0.lock() {
                 state.netd = Some(client);
-                // Merge, never replace: a Character added during
-                // the respawn keeps its own routing entry.
                 for (id, entry) in routing {
-                    if state.characters.iter().any(|c| c.id == id) {
+                    if !state.characters.iter().any(|c| c.id == id) {
+                        continue;
+                    }
+                    let snapshot_seq = routes.get(&id).map(|(_, seq)| *seq);
+                    if state.route_seqs.get(&id).copied() == snapshot_seq {
                         state.routing.insert(id, entry);
+                    } else if let Some(route) = state.routes.get(&id).cloned() {
+                        let seq = state.alloc_route_seq(&id);
+                        changed.push((id, route, seq));
                     }
                 }
                 let _ = app.emit("roster", state.dto(Vec::new()));
+            }
+            for (id, route, seq) in changed {
+                audit!(info, "netd.respawn_reapply", id = id, seq = seq);
+                let _ = apply_route(&host, &id, &route, seq);
             }
         }
         Err(e) => {

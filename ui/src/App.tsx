@@ -1030,18 +1030,29 @@ export function App() {
     [],
   );
 
+  // Returns an error message or null, like importPool: a route
+  // netd rejects fail-closes and must never read as assigned.
   const assignPool = useCallback(
-    (poolId: string | null) => {
+    async (poolId: string | null): Promise<string | null> => {
       const target = charactersRef.current.find((c) => c.tier === "Active");
-      if (!target || !inTauri) return;
-      void invoke<RosterDto>("assign_pool", { id: target.id, poolId })
-        .then((dto) => {
-          applySnapshot(dto);
-          void invoke<Pool[]>("pools_snapshot")
-            .then(setPools)
-            .catch(() => {});
-        })
-        .catch(() => {});
+      if (!target) return "No active Character.";
+      if (!inTauri) return "Assigning a route needs the Lobby app.";
+      try {
+        applySnapshot(
+          await invoke<RosterDto>("assign_pool", { id: target.id, poolId }),
+        );
+        setPools(await invoke<Pool[]>("pools_snapshot"));
+        return null;
+      } catch (error) {
+        // Refresh so the fail-closed band shows the real state.
+        void invoke<RosterDto>("roster_snapshot")
+          .then(applySnapshot)
+          .catch(() => {});
+        void invoke<Pool[]>("pools_snapshot")
+          .then(setPools)
+          .catch(() => {});
+        return String(error);
+      }
     },
     [applySnapshot],
   );
@@ -1480,7 +1491,7 @@ export function App() {
                       <button
                         type="button"
                         className="chrome-button pressable px-4 py-2 text-ink1"
-                        onClick={() => assignPool("direct")}
+                        onClick={() => void assignPool("direct")}
                       >
                         Use Direct
                       </button>
