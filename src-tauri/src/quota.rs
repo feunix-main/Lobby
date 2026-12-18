@@ -316,11 +316,16 @@ pub fn parse_quota_payload(payload: &serde_json::Value, now_ms: u64) -> Option<Q
         .or_else(|| usage.get("state"))
         .and_then(|v| v.as_str())
         .and_then(capped);
-    // State-only usage (a status word with no numeric percent,
-    // for example UNLIMITED) is still a reading: percent stays
-    // unknown and the sidebar shows the status instead.
+    // State-only usage (a status word with no numeric percent)
+    // is still a reading: UNLIMITED keeps percent unknown and
+    // the sidebar shows the status, DEPLETED/EXHAUSTED means
+    // exactly nothing left, any other status stays unknown.
+    let depleted = status.as_deref().is_some_and(|s| {
+        s.eq_ignore_ascii_case("depleted") || s.eq_ignore_ascii_case("exhausted")
+    });
     let percent_left = match percent_used {
         Some(used) => Some((100.0 - used).round().clamp(0.0, 100.0) as u8),
+        None if depleted => Some(0),
         None if status.is_some() => None,
         None => return None,
     };
@@ -712,6 +717,7 @@ pub const QUOTA_PROBE_SCRIPT: &str = r#"
       // runtime's sync require: the minified export first, then
       // the default, then the first function export. Never a
       // blind walk over every export.
+      let moduleError = null;
       if (ids.subscriptionModule) {
         const requireModule = typeof ctx.i === "function" ? ctx.i
           : (typeof ctx.r === "function" ? ctx.r : null);
@@ -729,10 +735,11 @@ pub const QUOTA_PROBE_SCRIPT: &str = r#"
               if (fromModule) { diag.path = "module"; done(fromModule); return; }
             }
           } catch (error) {
-            const category = classify(error);
-            if (category === "auth-required" || category === "checkpoint") {
-              throw error;
-            }
+            // A throw on the module path never aborts the
+            // probe: the callServer fallback still gets its
+            // chance, and this category is only reported if
+            // nothing else answers either.
+            moduleError = classify(error);
           }
         }
       }
@@ -757,7 +764,9 @@ pub const QUOTA_PROBE_SCRIPT: &str = r#"
         done({ ok: false, error: "usage-missing" });
         return;
       }
-      if (!ids.action && !ids.subscriptionModule && !ids.preloadModule) {
+      if (moduleError === "auth-required" || moduleError === "checkpoint") {
+        done({ ok: false, error: moduleError });
+      } else if (!ids.action && !ids.subscriptionModule && !ids.preloadModule) {
         done({ ok: false, error: "action-missing" });
       } else if (!ids.subscriptionModule && !ids.action) {
         done({ ok: false, error: "module-missing" });
@@ -841,6 +850,14 @@ mod tests {
         .expect("reading");
         assert_eq!(reading.percent_left, Some(75));
         assert_eq!(reading.status.as_deref(), Some("NORMAL"));
+        // DEPLETED is exactly nothing left, never a dash.
+        let reading = parse_quota_payload(
+            &payload(r#"{"ok":true,"usage":{"state":"DEPLETED"}}"#),
+            5,
+        )
+        .expect("reading");
+        assert_eq!(reading.percent_left, Some(0));
+        assert_eq!(reading.status.as_deref(), Some("DEPLETED"));
     }
 
     #[test]
