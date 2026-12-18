@@ -256,8 +256,8 @@ func TestSetRouteSeqStaleDropped(t *testing.T) {
 	if _, err := m.setRouteSeq("c-1", routeConfig{Kind: "http", Addr: httpUp.addr}, 9); err != nil {
 		t.Fatal(err)
 	}
-	if st := accountState(t, m, "c-1"); st.State != stateStandby || st.Kind != "closed" {
-		t.Fatalf("status %+v, want standby/closed (stale resurrection blocked)", st)
+	if st := accountState(t, m, "c-1"); st.State != stateFailClosed || st.Kind != "closed" {
+		t.Fatalf("status %+v, want fail_closed/closed (rejected intent fail-closes, stale resurrection blocked)", st)
 	}
 }
 

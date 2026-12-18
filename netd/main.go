@@ -111,8 +111,10 @@ func (m *manager) closeAccount(id string) {
 }
 
 // setRouteSeq hot-swaps the upstream behind the account's stable
-// endpoint. Validation happens before any swap, so a bad config
-// leaves the previous route untouched and returns an error. The
+// endpoint. A rejected config fail-closes the endpoint (previous
+// route cut, slot released) and returns an error: the previous
+// route must never keep carrying traffic under a newer intent the
+// user believes is live. The
 // whole operation runs under the account mutex, and a sequence
 // older than the newest applied intent is dropped as stale: two
 // route changes racing through the host can never install in the
@@ -158,7 +160,7 @@ func (m *manager) setRouteSeq(id string, route routeConfig, seq uint64) (routeSt
 		dial, owns, state = &directDialer{d: net.Dialer{Timeout: 15 * time.Second}}, true, stateDirect
 	case "http", "socks5":
 		if _, _, err := net.SplitHostPort(route.Addr); err != nil {
-			return "", fmt.Errorf("%s upstream addr: %w", route.Kind, err)
+			return m.rejectRoute(id, acct, route, fmt.Errorf("%s upstream addr: %w", route.Kind, err))
 		}
 		if route.Kind == "http" {
 			dial = &httpDialer{addr: route.Addr, username: route.Username, password: route.Password, d: net.Dialer{Timeout: 15 * time.Second}}
@@ -168,10 +170,10 @@ func (m *manager) setRouteSeq(id string, route routeConfig, seq uint64) (routeSt
 		owns, state = true, stateConnecting
 	case "wireguard":
 		if route.WG == nil {
-			return "", errors.New("wireguard route missing wg config")
+			return m.rejectRoute(id, acct, route, errors.New("wireguard route missing wg config"))
 		}
 		if err := route.WG.validate(); err != nil {
-			return "", err
+			return m.rejectRoute(id, acct, route, err)
 		}
 		cfg := *route.WG
 		if route.Proton {
@@ -189,7 +191,7 @@ func (m *manager) setRouteSeq(id string, route routeConfig, seq uint64) (routeSt
 				break
 			}
 			if err != nil {
-				return "", err
+				return m.rejectRoute(id, acct, route, err)
 			}
 			dial, owns, slotHeld = shared, false, true
 			state = stateConnecting
@@ -207,7 +209,7 @@ func (m *manager) setRouteSeq(id string, route routeConfig, seq uint64) (routeSt
 			dial, owns, state = d, true, stateConnecting
 		}
 	default:
-		return "", fmt.Errorf("unknown route kind %q", route.Kind)
+		return m.rejectRoute(id, acct, route, fmt.Errorf("unknown route kind %q", route.Kind))
 	}
 
 	// Release the previous slot hold only when the new route is not
@@ -226,6 +228,24 @@ func (m *manager) setRouteSeq(id string, route routeConfig, seq uint64) (routeSt
 	// upstream must not continue under the new route identity.
 	acct.ep.swap(dial, owns, state, guard, true)
 	return state, nil
+}
+
+// rejectRoute fail-closes an account whose newest route intent
+// netd refused: live connections cut, previous dialer closed (or
+// the shared slot hold released), state latched fail_closed until
+// an explicit retry or new route. The rejected intent is recorded
+// so status never claims the previous route is still the intent.
+// Caller holds acct.mu.
+func (m *manager) rejectRoute(id string, acct *account, route routeConfig, err error) (routeState, error) {
+	held := acct.slotHeld
+	acct.route = route
+	acct.protonFP = ""
+	acct.slotHeld = false
+	acct.ep.failClosedFrom(acct.ep.currentDialer(), "route rejected: "+err.Error())
+	if held {
+		m.slot.release(id)
+	}
+	return stateFailClosed, err
 }
 
 func (m *manager) newWGDialer(cfg wgConfig) *wgDialer {

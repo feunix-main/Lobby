@@ -83,7 +83,7 @@ export function PoolsView({
   pools: Pool[];
   activeName: string | null;
   onImport: (name: string, confText: string) => Promise<string | null>;
-  onAssign: (poolId: string | null) => void;
+  onAssign: (poolId: string | null) => Promise<string | null>;
   onRemovePool: (poolId: string) => void;
 }) {
   const [importError, setImportError] = useState<string | null>(null);
@@ -150,10 +150,19 @@ export function PoolsView({
                 className="chrome-button pressable px-3 py-1.5 text-ink1"
                 disabled={activeName === null}
                 onClick={() => {
-                  onAssign(pool.id);
-                  setNotice(
-                    `${pool.name} assigned to ${activeName ?? "Character"}.`,
-                  );
+                  void onAssign(pool.id).then((error) => {
+                    if (error) {
+                      setNotice(null);
+                      setImportError(
+                        `Route not assigned: ${error}. Traffic stays blocked.`,
+                      );
+                    } else {
+                      setImportError(null);
+                      setNotice(
+                        `${pool.name} assigned to ${activeName ?? "Character"}.`,
+                      );
+                    }
+                  });
                 }}
               >
                 Use for {activeName ?? "Character"}
@@ -197,8 +206,15 @@ export function PoolsView({
           className="chrome-button pressable px-3 py-2 text-ink2"
           disabled={activeName === null}
           onClick={() => {
-            onAssign(null);
-            setNotice(`Route cleared for ${activeName ?? "Character"}.`);
+            void onAssign(null).then((error) => {
+              if (error) {
+                setNotice(null);
+                setImportError(`Route not cleared: ${error}.`);
+              } else {
+                setImportError(null);
+                setNotice(`Route cleared for ${activeName ?? "Character"}.`);
+              }
+            });
           }}
         >
           Clear route

@@ -1,6 +1,8 @@
 //! WireGuard .conf parsing (pure, unit-tested). Clean-room: the
 //! format is the public wg-quick INI layout; no reference code.
-//! Errors name the missing field only, never key material.
+//! Errors name the missing or invalid field only, never key
+//! material. Semantic validation mirrors netd's route validation,
+//! so a config netd would reject at assign time never imports.
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WgConf {
@@ -65,7 +67,7 @@ pub fn parse_wireguard_conf(text: &str) -> Result<WgConf, String> {
     if addresses.is_empty() {
         return Err("missing Address".to_string());
     }
-    Ok(WgConf {
+    let conf = WgConf {
         private_key: need(private_key, "PrivateKey")?,
         addresses,
         dns,
@@ -78,14 +80,79 @@ pub fn parse_wireguard_conf(text: &str) -> Result<WgConf, String> {
             allowed
         },
         keepalive_seconds: keepalive,
-    })
+    };
+    validate(&conf)?;
+    Ok(conf)
+}
+
+/// A WireGuard key is 32 bytes, base64 with one padding character
+/// (44 characters). Charset and shape only; the value is never
+/// echoed in an error.
+fn valid_key(value: &str) -> bool {
+    let bytes = value.trim().as_bytes();
+    bytes.len() == 44
+        && bytes[43] == b'='
+        && bytes[..43]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'+' || *b == b'/')
+}
+
+fn valid_addr_or_prefix(value: &str) -> bool {
+    match value.split_once('/') {
+        None => value.parse::<std::net::IpAddr>().is_ok(),
+        Some((addr, prefix)) => match addr.parse::<std::net::IpAddr>() {
+            Ok(std::net::IpAddr::V4(_)) => prefix.parse::<u8>().is_ok_and(|n| n <= 32),
+            Ok(std::net::IpAddr::V6(_)) => prefix.parse::<u8>().is_ok_and(|n| n <= 128),
+            Err(_) => false,
+        },
+    }
+}
+
+/// Mirror of netd wgConfig.validate: same fields, same rules, so
+/// import and assign can never disagree about a config.
+fn validate(conf: &WgConf) -> Result<(), String> {
+    if !valid_key(&conf.private_key) {
+        return Err("PrivateKey is not a WireGuard key".to_string());
+    }
+    if !valid_key(&conf.peer_public_key) {
+        return Err("PublicKey is not a WireGuard key".to_string());
+    }
+    if let Some(psk) = &conf.preshared_key {
+        if !valid_key(psk) {
+            return Err("PresharedKey is not a WireGuard key".to_string());
+        }
+    }
+    let Some((host, port)) = conf.endpoint.rsplit_once(':') else {
+        return Err("Endpoint must be an IP address and port".to_string());
+    };
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    if host.parse::<std::net::IpAddr>().is_err() {
+        return Err("Endpoint host must be an IP address (a hostname would leak DNS)".to_string());
+    }
+    if !port.parse::<u16>().is_ok_and(|n| n >= 1) {
+        return Err("Endpoint port is not valid".to_string());
+    }
+    if conf.addresses.iter().any(|a| !valid_addr_or_prefix(a)) {
+        return Err("Address is not a valid IP address or prefix".to_string());
+    }
+    if conf
+        .dns
+        .iter()
+        .any(|d| d.parse::<std::net::IpAddr>().is_err())
+    {
+        return Err("DNS must be IP addresses".to_string());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const SAMPLE: &str = "[Interface]\nPrivateKey = cHJpdmF0ZQ==\nAddress = 10.2.0.2/32\nDNS = 10.2.0.1\n\n[Peer]\nPublicKey = cHVibGlj\nPresharedKey = cHNr\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = 203.0.113.7:51820\nPersistentKeepalive = 25\n";
+    const SAMPLE: &str = "[Interface]\nPrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\nAddress = 10.2.0.2/32\nDNS = 10.2.0.1\n\n[Peer]\nPublicKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\nPresharedKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = 203.0.113.7:51820\nPersistentKeepalive = 25\n";
 
     #[test]
     fn parses_full_conf() {
@@ -95,7 +162,10 @@ mod tests {
         assert_eq!(c.endpoint, "203.0.113.7:51820");
         assert_eq!(c.allowed_ips.len(), 2);
         assert_eq!(c.keepalive_seconds, Some(25));
-        assert_eq!(c.preshared_key.as_deref(), Some("cHNr"));
+        assert_eq!(
+            c.preshared_key.as_deref(),
+            Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+        );
     }
 
     #[test]
@@ -103,6 +173,23 @@ mod tests {
         assert!(parse_wireguard_conf("[Interface]\nPrivateKey = x\n").is_err());
         assert!(parse_wireguard_conf("not a conf").is_err());
         assert!(parse_wireguard_conf("").is_err());
+    }
+
+    #[test]
+    fn rejects_semantically_invalid_conf() {
+        // Bad key shape, hostname endpoint (DNS leak), bad port,
+        // bad address, bad DNS: each rejected at import, the same
+        // configs netd would reject at assign time.
+        for bad in [
+            SAMPLE.replace(&"A".repeat(43), "short"),
+            SAMPLE.replace("203.0.113.7:51820", "vpn.example.com:51820"),
+            SAMPLE.replace("203.0.113.7:51820", "203.0.113.7:99999"),
+            SAMPLE.replace("203.0.113.7:51820", "203.0.113.7"),
+            SAMPLE.replace("10.2.0.2/32", "not-an-address"),
+            SAMPLE.replace("10.2.0.1", "dns.example.com"),
+        ] {
+            assert!(parse_wireguard_conf(&bad).is_err(), "accepted: {bad}");
+        }
     }
 
     #[test]

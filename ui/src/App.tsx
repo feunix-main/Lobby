@@ -21,6 +21,7 @@ import {
   WakeView,
   WarmCapView,
 } from "./edge";
+import { externalLinkEdge, isHttpUrl } from "./external";
 import {
   isTopBandUpdate,
   type UpdateCheckResult,
@@ -741,13 +742,17 @@ export function App() {
       // A2: host intercepts NewWindowRequested and asks here;
       // nothing opens in the system browser automatically.
       listen<{ url: string; id: string }>("external-link", (event) => {
-        setEdge({
-          kind: "external",
-          url: event.payload.url,
-          name:
-            charactersRef.current.find((c) => c.id === event.payload.id)
-              ?.name ?? "Character",
-        });
+        // P1 TOCTOU: never overwrite a dialog already shown, and
+        // never surface a non-http(s) link for confirmation.
+        setEdge((current) =>
+          externalLinkEdge<EdgeView>(current, {
+            kind: "external" as const,
+            url: event.payload.url,
+            name:
+              charactersRef.current.find((c) => c.id === event.payload.id)
+                ?.name ?? "Character",
+          }),
+        );
       }),
       listen<{ percent: number | null }>("update-progress", (event) => {
         setUpdate((prev) =>
@@ -1030,18 +1035,29 @@ export function App() {
     [],
   );
 
+  // Returns an error message or null, like importPool: a route
+  // netd rejects fail-closes and must never read as assigned.
   const assignPool = useCallback(
-    (poolId: string | null) => {
+    async (poolId: string | null): Promise<string | null> => {
       const target = charactersRef.current.find((c) => c.tier === "Active");
-      if (!target || !inTauri) return;
-      void invoke<RosterDto>("assign_pool", { id: target.id, poolId })
-        .then((dto) => {
-          applySnapshot(dto);
-          void invoke<Pool[]>("pools_snapshot")
-            .then(setPools)
-            .catch(() => {});
-        })
-        .catch(() => {});
+      if (!target) return "No active Character.";
+      if (!inTauri) return "Assigning a route needs the Lobby app.";
+      try {
+        applySnapshot(
+          await invoke<RosterDto>("assign_pool", { id: target.id, poolId }),
+        );
+        setPools(await invoke<Pool[]>("pools_snapshot"));
+        return null;
+      } catch (error) {
+        // Refresh so the fail-closed band shows the real state.
+        void invoke<RosterDto>("roster_snapshot")
+          .then(applySnapshot)
+          .catch(() => {});
+        void invoke<Pool[]>("pools_snapshot")
+          .then(setPools)
+          .catch(() => {});
+        return String(error);
+      }
     },
     [applySnapshot],
   );
@@ -1480,7 +1496,7 @@ export function App() {
                       <button
                         type="button"
                         className="chrome-button pressable px-4 py-2 text-ink1"
-                        onClick={() => assignPool("direct")}
+                        onClick={() => void assignPool("direct")}
                       >
                         Use Direct
                       </button>
@@ -1538,12 +1554,13 @@ export function App() {
                     characterName={edge.name}
                     url={edge.url}
                     onOpen={() => {
-                      if (inTauri) {
-                        void invoke("open_external", { url: edge.url }).catch(
-                          () => {},
-                        );
-                      }
+                      // Bind to the URL rendered in this dialog,
+                      // captured now; re-validate before opening.
+                      const url = edge.url;
                       setEdge(null);
+                      if (inTauri && isHttpUrl(url)) {
+                        void invoke("open_external", { url }).catch(() => {});
+                      }
                     }}
                     onCopy={() => {
                       const url = edge.url;
