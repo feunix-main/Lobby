@@ -158,14 +158,15 @@ pub fn clamp_plan(
 /// geometry math is wrong somewhere and looping would freeze the
 /// whole desktop. After `MAX_CORRECTIONS` consecutive corrections
 /// the breaker trips and clamping stops for the rest of the
-/// session (re-armed only on a real scale-factor change). The
-/// window may sit slightly outside the work area, but the UI
-/// thread stays free and Lobby can be closed normally. Degraded
-/// geometry beats a frozen PC.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// session (re-armed only when the scale factor actually
+/// changes, see `observe_scale`). The window may sit slightly
+/// outside the work area, but the UI thread stays free and Lobby
+/// can be closed normally. Degraded geometry beats a frozen PC.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct ClampBreaker {
     corrections: u32,
     tripped: bool,
+    last_scale: Option<f64>,
 }
 
 impl ClampBreaker {
@@ -175,6 +176,7 @@ impl ClampBreaker {
         Self {
             corrections: 0,
             tripped: false,
+            last_scale: None,
         }
     }
 
@@ -194,17 +196,32 @@ impl ClampBreaker {
 
     /// A clamp pass that needed no correction proves convergence;
     /// reset the consecutive counter (a tripped breaker stays
-    /// tripped until re-armed by a scale-factor change).
+    /// tripped until the scale factor actually changes).
     pub fn note_converged(&mut self) {
         if !self.tripped {
             self.corrections = 0;
         }
     }
 
-    /// Re-arm after a real scale-factor change.
-    pub fn rearm(&mut self) {
-        self.corrections = 0;
-        self.tripped = false;
+    /// Observe the window's current scale factor on every clamp
+    /// pass; returns true when this re-armed the breaker. Only a
+    /// genuine change from the last observed scale re-arms: a
+    /// correction can itself raise ScaleFactorChanged at the
+    /// same scale (the 125% freeze class), and re-arming on every
+    /// such event reset the counter before it could ever trip,
+    /// leaving the loop unbounded. The first observation only
+    /// seeds the scale, so a same-scale event storm right after
+    /// startup cannot re-arm either.
+    pub fn observe_scale(&mut self, scale: f64) -> bool {
+        let changed = self
+            .last_scale
+            .is_some_and(|last| (last - scale).abs() > f64::EPSILON);
+        self.last_scale = Some(scale);
+        if changed {
+            self.corrections = 0;
+            self.tripped = false;
+        }
+        changed
     }
 
     pub fn is_tripped(&self) -> bool {
@@ -516,16 +533,50 @@ mod tests {
         assert_eq!(allowed, ClampBreaker::MAX_CORRECTIONS);
         assert!(breaker.is_tripped());
         // Converged passes do not resurrect a tripped breaker;
-        // only a scale-factor change re-arms it.
+        // only a genuine scale-factor change re-arms it.
         breaker.note_converged();
         assert!(!breaker.allow_correction());
-        breaker.rearm();
+        assert!(!breaker.observe_scale(1.25), "first sighting only seeds");
+        assert!(!breaker.allow_correction());
+        assert!(breaker.observe_scale(1.0), "real change re-arms");
         assert!(breaker.allow_correction());
         // A converged pass resets the consecutive counter.
         breaker.note_converged();
         for _ in 0..ClampBreaker::MAX_CORRECTIONS {
             assert!(breaker.allow_correction());
         }
+    }
+
+    #[test]
+    fn clamp_breaker_same_scale_event_storm_never_rearms() {
+        // The rearm bug: the host re-armed unconditionally on
+        // every ScaleFactorChanged, so a correction that raised
+        // another same-scale event reset the counter forever and
+        // the breaker never tripped (125% freeze class). Simulate
+        // that loop: observe + correct, 100 rounds at 1.25.
+        let mut breaker = ClampBreaker::default();
+        let mut allowed = 0;
+        for _ in 0..100 {
+            assert!(!breaker.observe_scale(1.25));
+            if breaker.allow_correction() {
+                allowed += 1;
+            }
+        }
+        assert_eq!(allowed, ClampBreaker::MAX_CORRECTIONS);
+        assert!(breaker.is_tripped());
+        // Moving to a genuinely different scale re-arms exactly
+        // once; the storm at the new scale is bounded again.
+        assert!(breaker.observe_scale(1.5));
+        assert!(!breaker.is_tripped());
+        let mut allowed = 0;
+        for _ in 0..100 {
+            assert!(!breaker.observe_scale(1.5));
+            if breaker.allow_correction() {
+                allowed += 1;
+            }
+        }
+        assert_eq!(allowed, ClampBreaker::MAX_CORRECTIONS);
+        assert!(breaker.is_tripped());
     }
 
     #[test]
