@@ -1,6 +1,6 @@
 {
   "name": "lobby-ui",
-  "version": "0.2.6",
+  "version": "0.2.7",
   "private": true,
   "type": "module",
   "packageManager": "pnpm@11.29.1",
@@ -19,11 +19,11 @@
     "@biomejs/biome": "^2.6.11",
     "@tailwindcss/vite": "^4.3.5",
     "@tauri-apps/cli": "2.13.1",
-    "@types/react": "^19.0.0",
+    "@types/react": "^19.3.4",
     "@types/react-dom": "^19.0.0",
     "@vitejs/plugin-react": "^6.3.1",
     "tailwindcss": "^4.3.5",
     "typescript": "^5.9.3",
-    "vite": "^8.4.2"
+    "vite": "^8.4.4"
   }
 }
