@@ -1591,8 +1591,17 @@ fn clamp_window(window: &tauri::Window, trigger: ClampTrigger) {
 }
 
 fn clamp_window_inner(window: &tauri::Window, trigger: ClampTrigger) {
-    if trigger == ClampTrigger::ScaleChanged {
-        CLAMP_BREAKER.with(|b| b.borrow_mut().rearm());
+    // Observe the scale on every pass, before the maximized /
+    // minimized skip, so the breaker always knows the current
+    // scale. It re-arms only on a genuine change: re-arming on
+    // every ScaleFactorChanged let a correction that raised a
+    // same-scale event reset the counter forever, so the breaker
+    // never tripped (the 125% freeze class).
+    let Ok(scale) = window.scale_factor() else {
+        return;
+    };
+    if CLAMP_BREAKER.with(|b| b.borrow_mut().observe_scale(scale)) {
+        audit!(info, "window.clamp_rearm", scale = scale);
     }
     let maximized = window.is_maximized().unwrap_or(false);
     let minimized = window.is_minimized().unwrap_or(false);
@@ -1606,7 +1615,7 @@ fn clamp_window_inner(window: &tauri::Window, trigger: ClampTrigger) {
         );
         return;
     }
-    let (Ok(monitor), Ok(scale)) = (window.current_monitor(), window.scale_factor()) else {
+    let Ok(monitor) = window.current_monitor() else {
         return;
     };
     let Some(monitor) = monitor else { return };
