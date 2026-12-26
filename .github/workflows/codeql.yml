@@ -9,6 +9,11 @@ on:
     - cron: "23 4 * * 1"
 permissions:
   contents: read
+# No paths-ignore: analyze contexts are required checks, skipping
+# them on docs PRs would hang those PRs. Cancel superseded PR runs only.
+concurrency:
+  group: codeql-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   analyze:
     name: analyze (${{ matrix.language }})
