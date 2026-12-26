@@ -140,6 +140,10 @@ pub fn create_account_webview(
             .expect("static proxy url shape"),
     )
     .additional_browser_args(args)
+    // Quota ids are captured while page chunks register, which
+    // only an initialization script can see; it no-ops off
+    // muse.ai and never touches cookies or page content.
+    .initialization_script(crate::quota::QUOTA_EARLY_HOOK_SCRIPT)
     // Finished-load evidence: "panel load" alone only proves a
     // navigation was issued, this proves the page completed.
     .on_page_load({
