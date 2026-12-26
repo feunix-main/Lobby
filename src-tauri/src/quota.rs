@@ -160,10 +160,14 @@ pub struct ProbeDiag {
     pub scripts_scanned: u64,
     pub chunks_scanned: u64,
     pub modules_scanned: u64,
+    /// True when the early registration hook had already
+    /// captured at least one id before the probe ran, so the
+    /// audit log separates early capture from bundle fallback.
+    pub captured: bool,
     pub action_found: bool,
     pub preload_found: bool,
     pub module_found: bool,
-    /// preload / module / call-server / none
+    /// module / call-server / none
     pub path: String,
 }
 
@@ -201,20 +205,39 @@ fn find_usage(
     value: &serde_json::Value,
     depth: u8,
 ) -> Option<&serde_json::Map<String, serde_json::Value>> {
+    // Two passes: a node with numeric/status usage wins over a
+    // state-only node (for example UNLIMITED with no percent),
+    // and unrelated `state` fields elsewhere in the payload
+    // never shadow the real usage node.
+    find_usage_pass(value, depth, false).or_else(|| find_usage_pass(value, depth, true))
+}
+
+fn find_usage_pass(
+    value: &serde_json::Value,
+    depth: u8,
+    state_only: bool,
+) -> Option<&serde_json::Map<String, serde_json::Value>> {
     if depth > 6 {
         return None;
     }
     match value {
         serde_json::Value::Object(map) => {
-            let has_usage = ["percentUsed", "percent_used", "quotaStatus", "quota_status"]
-                .iter()
-                .any(|k| map.contains_key(*k));
+            let has_usage = if state_only {
+                map.get("state").is_some_and(|v| v.is_string())
+            } else {
+                ["percentUsed", "percent_used", "quotaStatus", "quota_status"]
+                    .iter()
+                    .any(|k| map.contains_key(*k))
+            };
             if has_usage {
                 return Some(map);
             }
-            map.values().find_map(|v| find_usage(v, depth + 1))
+            map.values()
+                .find_map(|v| find_usage_pass(v, depth + 1, state_only))
         }
-        serde_json::Value::Array(items) => items.iter().find_map(|v| find_usage(v, depth + 1)),
+        serde_json::Value::Array(items) => items
+            .iter()
+            .find_map(|v| find_usage_pass(v, depth + 1, state_only)),
         _ => None,
     }
 }
@@ -293,12 +316,17 @@ pub fn parse_quota_payload(payload: &serde_json::Value, now_ms: u64) -> Option<Q
         .or_else(|| usage.get("state"))
         .and_then(|v| v.as_str())
         .and_then(capped);
-    let unlimited = status
-        .as_deref()
-        .is_some_and(|s| s.eq_ignore_ascii_case("unlimited"));
+    // State-only usage (a status word with no numeric percent)
+    // is still a reading: UNLIMITED keeps percent unknown and
+    // the sidebar shows the status, DEPLETED/EXHAUSTED means
+    // exactly nothing left, any other status stays unknown.
+    let depleted = status.as_deref().is_some_and(|s| {
+        s.eq_ignore_ascii_case("depleted") || s.eq_ignore_ascii_case("exhausted")
+    });
     let percent_left = match percent_used {
         Some(used) => Some((100.0 - used).round().clamp(0.0, 100.0) as u8),
-        None if unlimited => None,
+        None if depleted => Some(0),
+        None if status.is_some() => None,
         None => return None,
     };
     Some(QuotaReading {
@@ -330,6 +358,7 @@ fn parse_diag(payload: &serde_json::Value) -> ProbeDiag {
         scripts_scanned: num("scriptsScanned"),
         chunks_scanned: num("chunksScanned"),
         modules_scanned: num("modulesScanned"),
+        captured: flag("captured"),
         action_found: flag("actionFound"),
         preload_found: flag("preloadFound"),
         module_found: flag("moduleFound"),
@@ -363,30 +392,154 @@ pub fn parse_probe_payload(payload: &serde_json::Value, now_ms: u64) -> ProbeRep
     }
 }
 
+/// Early registration hook, installed as an initialization
+/// script on every account webview so it runs before the page's
+/// own scripts. By the time a probe could evaluate inside the
+/// loaded page, the chunk registry that names the subscription
+/// action and modules is gone (the runtime replaced the queue),
+/// so the ids must be captured while chunks register: this
+/// wraps the registration queue's push, and a property setter
+/// adopts the runtime object when it replaces the queue and
+/// wraps its push the same way. Each registering chunk's module
+/// factories are scanned by source for the subscription action
+/// reference, the module defining it (the numeric id preceding
+/// its factory, or its key in a module map), and the preload
+/// module id in the exact preload call shape. Captured ids land
+/// on `window.__lobbyQuotaIds` for the probe; nothing else is
+/// read, stored, or sent anywhere, and scanning stops once all
+/// three ids are known. Only muse.ai is hooked, the hook is
+/// idempotent per page, every step is guarded so it can never
+/// break the page, and original push behavior and return values
+/// are preserved exactly.
+pub const QUOTA_EARLY_HOOK_SCRIPT: &str = r#"
+(() => {
+  try {
+    if (location.hostname !== "muse.ai") return;
+    if (window.__lobbyQuotaHook) return;
+    window.__lobbyQuotaHook = true;
+    const ids = window.__lobbyQuotaIds ||
+      (window.__lobbyQuotaIds = {
+        action: null, subscriptionModule: null, preloadModule: null
+      });
+    const stats = window.__lobbyQuotaHookStats ||
+      (window.__lobbyQuotaHookStats = { chunks: 0, modules: 0 });
+    const actionPattern =
+      /createServerReference\)\s*\(\s*["']([0-9a-f]{32,64})["'][^)]*?["']fetchSubscriptionAction["']\)/;
+    const preloadPattern = /\.A\((\d+)\)\.then\(\(\{preloadHatchSettingsData/;
+    const complete = () =>
+      Boolean(ids.action && ids.subscriptionModule && ids.preloadModule);
+    const scanFactory = (moduleId, factory) => {
+      stats.modules += 1;
+      if (complete()) return;
+      let source = "";
+      try { source = Function.prototype.toString.call(factory); }
+      catch (_) { return; }
+      if (!ids.action) {
+        const match = source.match(actionPattern);
+        if (match) ids.action = match[1];
+      }
+      if (!ids.subscriptionModule &&
+          source.includes("fetchSubscriptionAction")) {
+        ids.subscriptionModule = moduleId;
+      }
+      if (!ids.preloadModule) {
+        const match = source.match(preloadPattern);
+        if (match) ids.preloadModule = Number(match[1]);
+      }
+    };
+    const seen = new WeakSet();
+    const scanChunk = (chunk, depth) => {
+      try {
+        if (!chunk || typeof chunk !== "object" || depth > 3) return;
+        if (seen.has(chunk)) return;
+        seen.add(chunk);
+        stats.chunks += 1;
+        if (!Array.isArray(chunk)) {
+          for (const [moduleId, factory] of Object.entries(chunk)) {
+            if (/^\d+$/.test(moduleId) && typeof factory === "function") {
+              scanFactory(Number(moduleId), factory);
+            }
+          }
+          return;
+        }
+        for (let i = 0; i < chunk.length; i += 1) {
+          const part = chunk[i];
+          if (typeof part === "number" &&
+              typeof chunk[i + 1] === "function") {
+            scanFactory(part, chunk[i + 1]);
+          } else if (part && typeof part === "object") {
+            scanChunk(part, depth + 1);
+          }
+        }
+      } catch (_) { /* scanning must never break registration */ }
+    };
+    const wrapPush = (target) => {
+      try {
+        if (!target || typeof target.push !== "function") return;
+        if (target.push.__lobbyQuotaWrapped) return;
+        const original = target.push;
+        const wrapped = function (...args) {
+          for (const arg of args) scanChunk(arg, 0);
+          return original.apply(this, args);
+        };
+        wrapped.__lobbyQuotaWrapped = true;
+        try {
+          Object.defineProperty(target, "push", {
+            value: wrapped, writable: true, configurable: true
+          });
+        } catch (_) {
+          try { target.push = wrapped; } catch (_) { /* keep original */ }
+        }
+      } catch (_) { /* keep the page's own push */ }
+    };
+    let current = globalThis.TURBOPACK;
+    const adopt = (value) => {
+      current = value;
+      if (Array.isArray(value)) {
+        for (const chunk of value) scanChunk(chunk, 0);
+      }
+      wrapPush(value);
+    };
+    try {
+      Object.defineProperty(globalThis, "TURBOPACK", {
+        configurable: true,
+        enumerable: true,
+        get() { return current; },
+        set(value) { if (value !== current) adopt(value); }
+      });
+    } catch (_) { /* fall through to wrapping what exists */ }
+    if (current !== undefined && current !== null) adopt(current);
+  } catch (_) { /* the hook must never break the page */ }
+})()
+"#;
+
 /// In-page probe, evaluated inside the account webview. It only
 /// runs on the muse.ai origin and asks the page's own runtime
-/// for the subscription data the page itself loads, trying the
-/// paths the page offers, in order:
+/// for the subscription data the page itself loads:
 ///
-/// 1. Scan the Turbopack chunk registry already on the page:
-///    module function sources name the subscription action, the
-///    module that defines it, and the preload module that loads
-///    account settings ahead of the UI.
-/// 2. Scan the site's own script bundles (bounded) for the same
-///    references when the registry did not yield them.
-/// 3. Load the preload module through the runtime and inspect
-///    what its preload call returns; then the subscription
-///    module's own function; then the runtime's server-action
-///    caller with the discovered action reference. No reference
-///    is hardcoded: everything is discovered from the page in
-///    this session and cached on the page only.
+/// 1. Use the ids the early registration hook captured while
+///    chunks loaded (see QUOTA_EARLY_HOOK_SCRIPT).
+/// 2. If ids are still missing, scan the site's own script
+///    bundles once per page load (all of them: the needed chunk
+///    sat beyond the old 64-script cap on Feunix's laptop, and
+///    re-fetching dozens of bundles every retry is waste) for
+///    the action reference and the exact preload call shape.
+/// 3. If the subscription module is still missing but the
+///    preload module is known, load the preload module through
+///    the runtime's async loader; registering its chunk lets
+///    the early hook capture the subscription module, which is
+///    then called through the runtime's sync require. The
+///    runtime's server-action caller with the discovered action
+///    reference is the last fallback. No reference is
+///    hardcoded: everything is discovered from the page in this
+///    session and cached on the page only.
 ///
 /// The probe first waits (bounded) for the page runtime to
 /// finish loading: before that, its global is only a queue
 /// and asking it runs nothing. Responses are inspected
-/// recursively for usage fields. The
-/// result left on `window.__lobbyQuotaResult` carries only the
-/// usage summary, an error category, and diagnostic counts,
+/// recursively for usage fields, including state-only usage.
+/// The result left on `window.__lobbyQuotaResult` carries only
+/// the usage summary, an error category, and diagnostic counts,
 /// never page content. The script returns immediately and
 /// never navigates the page.
 pub const QUOTA_PROBE_SCRIPT: &str = r#"
@@ -397,8 +550,8 @@ pub const QUOTA_PROBE_SCRIPT: &str = r#"
   window.__lobbyQuotaResult = null;
   const diag = {
     scriptsScanned: 0, chunksScanned: 0, modulesScanned: 0,
-    actionFound: false, preloadFound: false, moduleFound: false,
-    path: "none"
+    captured: false, actionFound: false, preloadFound: false,
+    moduleFound: false, path: "none"
   };
   const done = (value) => {
     value.diag = diag;
@@ -422,15 +575,16 @@ pub const QUOTA_PROBE_SCRIPT: &str = r#"
     }
     return null;
   };
-  const pickUsage = (node, depth) => {
+  const pickUsage = (node, depth, allowState) => {
     if (typeof node === "string" && depth === 0) {
       try { node = JSON.parse(node); } catch (_) { return null; }
     }
     if (!node || typeof node !== "object" || depth > 8) return null;
     if ("percentUsed" in node || "percent_used" in node ||
         "quotaStatus" in node || "quota_status" in node) return node;
+    if (allowState && typeof node.state === "string") return node;
     for (const value of Object.values(node)) {
-      const found = pickUsage(value, depth + 1);
+      const found = pickUsage(value, depth + 1, allowState);
       if (found) return found;
     }
     return null;
@@ -445,7 +599,7 @@ pub const QUOTA_PROBE_SCRIPT: &str = r#"
     return null;
   };
   const usageOf = (result) => {
-    const usage = pickUsage(result, 0);
+    const usage = pickUsage(result, 0, false) || pickUsage(result, 0, true);
     if (!usage) return null;
     return {
       ok: true,
@@ -469,28 +623,7 @@ pub const QUOTA_PROBE_SCRIPT: &str = r#"
   };
   const actionPattern =
     /createServerReference\)\s*\(\s*["']([0-9a-f]{32,64})["'][^)]*?["']fetchSubscriptionAction["']\)/;
-  const noteSource = (ids, moduleId, source) => {
-    if (!source) return;
-    if (!ids.action) {
-      const match = source.match(actionPattern);
-      if (match) ids.action = match[1];
-    }
-    if (source.includes("fetchSubscriptionAction") && moduleId !== null) {
-      if (!ids.subscriptionModule) ids.subscriptionModule = moduleId;
-    }
-    if (moduleId !== null && /preload/i.test(source) &&
-        (/subscription/i.test(source) || /settings/i.test(source))) {
-      if (!ids.preloadModule) ids.preloadModule = moduleId;
-    }
-  };
-  const moduleIdBefore = (text, index) => {
-    const windowText = text.slice(Math.max(0, index - 6000), index);
-    const matches = Array.from(windowText.matchAll(
-      /(?:^|[,{])\s*"?(\d{2,8})"?\s*:\s*(?:async\s*)?(?:function|\()/g
-    ));
-    if (matches.length === 0) return null;
-    return Number(matches[matches.length - 1][1]);
-  };
+  const preloadPattern = /\.A\((\d+)\)\.then\(\(\{preloadHatchSettingsData/;
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   // Before the page runtime finishes loading, TURBOPACK is
   // still a plain array queue: it has push, but pushing an
@@ -533,38 +666,27 @@ pub const QUOTA_PROBE_SCRIPT: &str = r#"
         (window.__lobbyQuotaIds = {
           action: null, subscriptionModule: null, preloadModule: null
         });
-      // Path 1: scan chunks already registered on the page.
-      // Each chunk entry carries a map of module id to factory
-      // function; the sources name what we are looking for.
-      if (Array.isArray(runtime) &&
-          (!ids.action || !ids.subscriptionModule || !ids.preloadModule)) {
-        for (const chunk of runtime) {
-          if (!Array.isArray(chunk)) continue;
-          diag.chunksScanned += 1;
-          for (const part of chunk) {
-            if (!part || typeof part !== "object") continue;
-            for (const [moduleId, factory] of Object.entries(part)) {
-              if (typeof factory !== "function") continue;
-              diag.modulesScanned += 1;
-              let source = "";
-              try { source = Function.prototype.toString.call(factory); }
-              catch (_) { continue; }
-              if (source.includes("fetchSubscriptionAction") ||
-                  /preload/i.test(source)) {
-                noteSource(ids, Number(moduleId), source);
-              }
-            }
-          }
-          if (ids.action && ids.subscriptionModule && ids.preloadModule) break;
-        }
+      diag.captured = Boolean(
+        ids.action || ids.subscriptionModule || ids.preloadModule
+      );
+      const stats = window.__lobbyQuotaHookStats;
+      if (stats) {
+        diag.chunksScanned = stats.chunks || 0;
+        diag.modulesScanned = stats.modules || 0;
       }
-      // Path 2: scan the site's own script bundles, bounded.
-      if (!ids.action || !ids.subscriptionModule || !ids.preloadModule) {
+      // Bundle fallback, at most once per page load and only
+      // while ids are missing: scan every bundle the page
+      // loaded, because the needed chunk can sit past any
+      // fixed cap, then remember the attempt on the page so
+      // retries minutes later never re-fetch the set.
+      if ((!ids.action || !ids.subscriptionModule || !ids.preloadModule) &&
+          !window.__lobbyQuotaScanned) {
+        window.__lobbyQuotaScanned = true;
         const scripts = Array.from(
           document.querySelectorAll('script[src*="/_next/static/"]')
-        ).slice(0, 64);
+        );
         for (const script of scripts) {
-          if (ids.action && ids.subscriptionModule && ids.preloadModule) break;
+          if (ids.action && ids.preloadModule) break;
           try {
             const text = await fetch(script.src, { cache: "force-cache" })
               .then((r) => r.text());
@@ -573,76 +695,56 @@ pub const QUOTA_PROBE_SCRIPT: &str = r#"
               const match = text.match(actionPattern);
               if (match) ids.action = match[1];
             }
-            if (!ids.subscriptionModule) {
-              const at = text.indexOf("fetchSubscriptionAction");
-              if (at >= 0) ids.subscriptionModule = moduleIdBefore(text, at);
-            }
             if (!ids.preloadModule) {
-              const preloadAt = text.search(/preload\w*(Subscription|Settings)/i);
-              if (preloadAt >= 0) ids.preloadModule = moduleIdBefore(text, preloadAt);
+              const match = text.match(preloadPattern);
+              if (match) ids.preloadModule = Number(match[1]);
             }
           } catch (_) { /* one unreadable bundle never blocks the rest */ }
         }
       }
+      // Loading the preload module registers its chunk, which
+      // the early hook scans as it registers; the subscription
+      // module id can appear on the shared ids object here.
+      if (!ids.subscriptionModule && ids.preloadModule &&
+          typeof ctx.A === "function") {
+        try { await ctx.A(ids.preloadModule); }
+        catch (_) { /* the callServer fallback may still answer */ }
+      }
       diag.actionFound = Boolean(ids.action);
       diag.preloadFound = Boolean(ids.preloadModule);
       diag.moduleFound = Boolean(ids.subscriptionModule);
-      const loadModule = async (moduleId) => {
-        if (moduleId === null || moduleId === undefined) return null;
-        const loaders = [ctx.A, ctx.i, typeof ctx === "function" ? ctx : null];
-        for (const load of loaders) {
-          if (typeof load !== "function") continue;
+      // The subscription module's own function, through the
+      // runtime's sync require: the minified export first, then
+      // the default, then the first function export. Never a
+      // blind walk over every export.
+      let moduleError = null;
+      if (ids.subscriptionModule) {
+        const requireModule = typeof ctx.i === "function" ? ctx.i
+          : (typeof ctx.r === "function" ? ctx.r : null);
+        if (requireModule) {
           try {
-            const mod = await load.call(ctx, moduleId);
-            if (mod) return mod;
-          } catch (_) { /* try the next loader */ }
-        }
-        return null;
-      };
-      const exportsOf = (mod) => {
-        if (!mod || typeof mod !== "object") return null;
-        return mod.exports && typeof mod.exports === "object" ? mod.exports : mod;
-      };
-      const callExport = async (mod, namePattern, args) => {
-        const exports = exportsOf(mod);
-        if (!exports) return { called: false, result: null };
-        const entries = Object.entries(exports)
-          .filter(([, value]) => typeof value === "function");
-        const preferred = entries.filter(([name, value]) =>
-          namePattern.test(name) || namePattern.test(value.name || ""));
-        for (const [, fn] of [...preferred, ...entries]) {
-          try {
-            return { called: true, result: await fn(...args) };
-          } catch (error) {
-            const category = classify(error);
-            if (category === "auth-required" || category === "checkpoint") {
-              throw error;
+            const mod = await requireModule.call(ctx, ids.subscriptionModule);
+            const ns = mod && mod.exports &&
+              typeof mod.exports === "object" ? mod.exports : mod;
+            const fn = ns && (typeof ns.f === "function" ? ns.f
+              : typeof ns.default === "function" ? ns.default
+              : Object.values(ns).find((v) => typeof v === "function"));
+            if (fn) {
+              const result = await fn({ includeAgreement: true });
+              const fromModule = usageOf(result);
+              if (fromModule) { diag.path = "module"; done(fromModule); return; }
             }
+          } catch (error) {
+            // A throw on the module path never aborts the
+            // probe: the callServer fallback still gets its
+            // chance, and this category is only reported if
+            // nothing else answers either.
+            moduleError = classify(error);
           }
         }
-        return { called: false, result: null };
-      };
-      // Path 3a: the preload module loads account data ahead of
-      // the UI; its result often already carries usage.
-      if (ids.preloadModule) {
-        const mod = await loadModule(ids.preloadModule);
-        const direct = usageOf(mod);
-        if (direct) { diag.path = "preload"; done(direct); return; }
-        const { result } = await callExport(mod, /preload/i, []);
-        const fromCall = usageOf(result);
-        if (fromCall) { diag.path = "preload"; done(fromCall); return; }
       }
-      // Path 3b: the subscription module's own function.
-      if (ids.subscriptionModule) {
-        const mod = await loadModule(ids.subscriptionModule);
-        const { result } = await callExport(
-          mod, /subscription/i, [{ includeAgreement: true }]
-        );
-        const fromModule = usageOf(result);
-        if (fromModule) { diag.path = "module"; done(fromModule); return; }
-      }
-      // Path 3c: the runtime's server-action caller with the
-      // discovered action reference.
+      // Last fallback: the runtime's server-action caller with
+      // the discovered action reference.
       let callServer = null;
       if (ctx.c && typeof ctx.c.values === "function") {
         for (const mod of ctx.c.values()) {
@@ -662,10 +764,12 @@ pub const QUOTA_PROBE_SCRIPT: &str = r#"
         done({ ok: false, error: "usage-missing" });
         return;
       }
-      if (!ids.action && !ids.subscriptionModule && !ids.preloadModule) {
+      if (moduleError === "auth-required" || moduleError === "checkpoint") {
+        done({ ok: false, error: moduleError });
+      } else if (!ids.action && !ids.subscriptionModule && !ids.preloadModule) {
         done({ ok: false, error: "action-missing" });
-      } else if (!ids.preloadModule && !ids.subscriptionModule) {
-        done({ ok: false, error: "preload-missing" });
+      } else if (!ids.subscriptionModule && !ids.action) {
+        done({ ok: false, error: "module-missing" });
       } else {
         done({ ok: false, error: "usage-missing" });
       }
@@ -728,13 +832,45 @@ mod tests {
     }
 
     #[test]
+    fn state_only_usage_is_a_reading() {
+        // The page can answer with a state word and no percent
+        // or quotaStatus at all; that used to be discarded.
+        let reading = parse_quota_payload(
+            &payload(r#"{"ok":true,"usage":{"state":"UNLIMITED"}}"#),
+            5,
+        )
+        .expect("reading");
+        assert_eq!(reading.percent_left, None);
+        assert_eq!(reading.status.as_deref(), Some("UNLIMITED"));
+        // A real usage node wins over an unrelated state field.
+        let reading = parse_quota_payload(
+            &payload(r#"{"state":"ready","usage":{"percentUsed":25,"state":"NORMAL"}}"#),
+            5,
+        )
+        .expect("reading");
+        assert_eq!(reading.percent_left, Some(75));
+        assert_eq!(reading.status.as_deref(), Some("NORMAL"));
+        // DEPLETED is exactly nothing left, never a dash.
+        let reading = parse_quota_payload(
+            &payload(r#"{"ok":true,"usage":{"state":"DEPLETED"}}"#),
+            5,
+        )
+        .expect("reading");
+        assert_eq!(reading.percent_left, Some(0));
+        assert_eq!(reading.status.as_deref(), Some("DEPLETED"));
+    }
+
+    #[test]
     fn missing_usage_and_errors_keep_last_known() {
         assert!(parse_quota_payload(&payload(r#"{"ok":false,"error":"401"}"#), 5).is_none());
         assert!(parse_quota_payload(&payload(r#"{"ok":true,"usage":{}}"#), 5).is_none());
         assert!(parse_quota_payload(&payload(r#"{"unrelated":true}"#), 5).is_none());
-        assert!(
-            parse_quota_payload(&payload(r#"{"usage":{"quotaStatus":"NORMAL"}}"#), 5).is_none()
-        );
+        // Status-only is a reading now, with unknown percent.
+        let status_only =
+            parse_quota_payload(&payload(r#"{"usage":{"quotaStatus":"NORMAL"}}"#), 5)
+                .expect("reading");
+        assert_eq!(status_only.percent_left, None);
+        assert_eq!(status_only.status.as_deref(), Some("NORMAL"));
     }
 
     #[test]
@@ -804,7 +940,7 @@ mod tests {
     fn probe_report_carries_diag_and_category() {
         let report = parse_probe_payload(
             &payload(
-                r#"{"ok":false,"error":"usage-missing","diag":{"scriptsScanned":12,"chunksScanned":3,"modulesScanned":40,"actionFound":true,"preloadFound":true,"moduleFound":false,"path":"none"}}"#,
+                r#"{"ok":false,"error":"usage-missing","diag":{"scriptsScanned":12,"chunksScanned":3,"modulesScanned":40,"captured":true,"actionFound":true,"preloadFound":true,"moduleFound":false,"path":"none"}}"#,
             ),
             5,
         );
@@ -812,42 +948,73 @@ mod tests {
         assert_eq!(report.error, Some("usage-missing"));
         assert_eq!(report.diag.scripts_scanned, 12);
         assert_eq!(report.diag.chunks_scanned, 3);
+        assert!(report.diag.captured);
         assert!(report.diag.action_found);
         assert!(report.diag.preload_found);
         assert!(!report.diag.module_found);
         let ok = parse_probe_payload(
             &payload(
-                r#"{"ok":true,"usage":{"percentUsed":10},"diag":{"path":"preload","scriptsScanned":0}}"#,
+                r#"{"ok":true,"usage":{"percentUsed":10},"diag":{"path":"module","scriptsScanned":0,"captured":true}}"#,
             ),
             5,
         );
         assert_eq!(ok.reading.expect("reading").percent_left, Some(90));
-        assert_eq!(ok.diag.path, "preload");
+        assert_eq!(ok.diag.path, "module");
+        assert!(ok.diag.captured);
         assert_eq!(ok.error, None);
     }
 
     #[test]
-    fn probe_script_has_chunk_preload_and_fallback_paths() {
-        // The dash on Feunix's laptop came from a probe with only
-        // the callServer path; these assertions keep every path.
+    fn early_hook_captures_ids_at_registration() {
+        // 0.2.5 probed only after load, when the chunk registry
+        // was already gone (chunks=0 in every log line), so the
+        // ids must be captured while chunks register.
+        for needle in [
+            "__lobbyQuotaHook",
+            "__lobbyQuotaIds",
+            "defineProperty(globalThis, \"TURBOPACK\"",
+            "wrapPush",
+            "original.apply(this, args)",
+            "fetchSubscriptionAction",
+            "preloadHatchSettingsData",
+            "subscriptionModule",
+            "preloadModule",
+        ] {
+            assert!(QUOTA_EARLY_HOOK_SCRIPT.contains(needle), "missing {needle}");
+        }
+        // Only muse.ai, and no hardcoded action reference.
+        assert!(QUOTA_EARLY_HOOK_SCRIPT.contains("location.hostname"));
+        assert!(!QUOTA_EARLY_HOOK_SCRIPT.contains("createServerReference)(\\\"0"));
+    }
+
+    #[test]
+    fn probe_script_uses_captured_ids_and_bounded_fallbacks() {
         for needle in [
             // Readiness wait: the pre-load queue is an array and
             // must never be mistaken for the loaded runtime.
             "waitRuntime",
             "!Array.isArray(runtime)",
             "await sleep(250)",
-            "Array.isArray(runtime)",
-            "chunksScanned",
-            "preloadModule",
-            "subscriptionModule",
-            "ctx.A",
-            "ctx.i",
-            "callServer",
-            "slice(0, 64)",
-            "fetchSubscriptionAction",
             "__lobbyQuotaIds",
+            "captured",
+            // Bundle fallback: every script, once per page load.
+            // The old 64-script cap hid the needed chunk.
+            "__lobbyQuotaScanned",
+            "preloadHatchSettingsData",
+            "ctx.A(ids.preloadModule)",
+            "ctx.i",
+            "ns.f",
+            "includeAgreement",
+            "callServer",
+            "fetchSubscriptionAction",
         ] {
             assert!(QUOTA_PROBE_SCRIPT.contains(needle), "missing {needle}");
+        }
+        // Dead code stays dead: no late registry scan (the
+        // runtime is never an array by then), no script cap, no
+        // guessed module ids, no blind export walk.
+        for gone in ["slice(0, 64)", "moduleIdBefore", "callExport", "noteSource"] {
+            assert!(!QUOTA_PROBE_SCRIPT.contains(gone), "still has {gone}");
         }
         // No hardcoded action reference: discovery only.
         assert!(!QUOTA_PROBE_SCRIPT.contains("createServerReference)(\\\"0"));
