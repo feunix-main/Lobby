@@ -1910,6 +1910,7 @@ fn spawn_quota(app: tauri::AppHandle) {
 fn spawn_telemetry(app: tauri::AppHandle) {
     std::thread::spawn(move || loop {
         std::thread::sleep(TELEMETRY_INTERVAL);
+        refresh_tray_icon(&app);
         let host = app.state::<Host>();
         let (ids, expired_plan) = {
             let Ok(mut state) = host.0.lock() else {
@@ -2279,6 +2280,14 @@ fn selftest_probe(port: u16, token: &str, target: &str) -> Result<u16, String> {
 }
 
 async fn run_selftest(app: &tauri::AppHandle) -> Result<(), String> {
+    // Tray exists, so window close hides to tray instead of
+    // exiting; Quit from the tray menu is the exit path.
+    selftest_check(
+        app.tray_by_id("lobby-tray").is_some()
+            && TRAY_READY.load(std::sync::atomic::Ordering::SeqCst),
+        "tray icon present",
+    )?;
+
     // Create: starts closed/standby, panel created blank
     // behind route-not-set-up, roster emitted immediately.
     let dto = add_character(
@@ -2701,15 +2710,146 @@ fn shell_open(target: &str) -> Result<(), String> {
     }
 }
 
+/// True once the tray icon exists. The window X only hides to
+/// tray while this is set: without a tray icon there would be
+/// no visible way back, so close keeps its old meaning.
+static TRAY_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// What a window close request means. Pure so the decision is
+/// unit-tested without a window.
+#[derive(Debug, PartialEq, Eq)]
+enum CloseAction {
+    HideToTray,
+    Exit,
+}
+
+fn close_action(tray_ready: bool) -> CloseAction {
+    if tray_ready {
+        CloseAction::HideToTray
+    } else {
+        CloseAction::Exit
+    }
+}
+
+/// Bring the main window back from tray/minimized and focus it.
+/// Used by the tray icon, its Open menu item, and a second
+/// launch (single-instance).
+fn show_main_window(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+/// Final LobbyArk mark by Lua, one geometry in two variants:
+/// black + amber for a light Windows taskbar, cream + amber
+/// for a dark one. A single-color mark disappears on one of
+/// the two, so the tray icon follows the taskbar theme.
+fn tray_icon(light_taskbar: bool) -> tauri::image::Image<'static> {
+    // Raw RGBA of Lua's 32px PNGs, decoded at build-prep time
+    // so no image decoder dependency ships for two icons.
+    let rgba: &[u8] = if light_taskbar {
+        include_bytes!("../icons/tray-light-32.rgba")
+    } else {
+        include_bytes!("../icons/tray-dark-32.rgba")
+    };
+    tauri::image::Image::new(rgba, 32, 32)
+}
+
+/// Windows taskbar theme from the registry
+/// (SystemUsesLightTheme). Defaults to dark, the Windows 10
+/// taskbar default, when the value is absent or unreadable.
+#[cfg(windows)]
+fn taskbar_light_theme() -> bool {
+    use windows::core::w;
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+    let mut value: u32 = 0;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("SystemUsesLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut value as *mut u32 as *mut core::ffi::c_void),
+            Some(&mut size),
+        )
+    };
+    status.is_ok() && value != 0
+}
+
+#[cfg(not(windows))]
+fn taskbar_light_theme() -> bool {
+    false
+}
+
+/// Last taskbar theme the tray icon was set for, so the
+/// telemetry tick only touches the icon on a real change.
+static TRAY_LIGHT_TASKBAR: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn refresh_tray_icon(app: &tauri::AppHandle) {
+    if !TRAY_READY.load(std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let light = taskbar_light_theme();
+    if TRAY_LIGHT_TASKBAR.swap(light, std::sync::atomic::Ordering::SeqCst) != light {
+        if let Some(tray) = app.tray_by_id("lobby-tray") {
+            let _ = tray.set_icon(Some(tray_icon(light)));
+        }
+    }
+}
+
+/// System tray: left-click reopens Lobby, right-click menu is
+/// Open Lobby / Quit Lobby. Closing the window hides to tray
+/// (Lobby, netd, and Warm Characters keep running); Quit exits
+/// through app.exit, which drops Host state and with it the
+/// netd job object, so no daemon outlives the app.
+fn build_tray(app: &tauri::AppHandle) -> Result<(), String> {
+    use tauri::menu::{Menu, MenuItem};
+    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+
+    let open = MenuItem::with_id(app, "open", "Open Lobby", true, None::<&str>)
+        .map_err(|e| e.to_string())?;
+    let quit = MenuItem::with_id(app, "quit", "Quit Lobby", true, None::<&str>)
+        .map_err(|e| e.to_string())?;
+    let menu = Menu::with_items(app, &[&open, &quit]).map_err(|e| e.to_string())?;
+    let mut builder = TrayIconBuilder::with_id("lobby-tray")
+        .tooltip("Lobby")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "open" => show_main_window(app),
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_main_window(tray.app_handle());
+            }
+        });
+    builder = builder.icon(tray_icon(taskbar_light_theme()));
+    let tray = builder.build(app).map_err(|e| e.to_string())?;
+    // Keep the icon alive for the app's lifetime.
+    app.manage(tray);
+    TRAY_LIGHT_TASKBAR.store(taskbar_light_theme(), std::sync::atomic::Ordering::SeqCst);
+    TRAY_READY.store(true, std::sync::atomic::Ordering::SeqCst);
+    Ok(())
+}
+
 fn main() {
     tauri::Builder::default()
         // Single-instance registered first (ADR-0001); focus manually.
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             audit!(info, "app.second_instance_focus");
-            if let Some(window) = app.get_window("main") {
-                let _ = window.unminimize();
-                let _ = window.set_focus();
-            }
+            show_main_window(app);
         }))
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
@@ -2885,6 +3025,14 @@ fn main() {
                             audit!(info, "window.scale_changed");
                             clamp_window(&w, ClampTrigger::ScaleChanged);
                         }
+                        tauri::WindowEvent::CloseRequested { api, .. }
+                            if close_action(TRAY_READY.load(std::sync::atomic::Ordering::SeqCst))
+                                == CloseAction::HideToTray =>
+                        {
+                            api.prevent_close();
+                            audit!(info, "app.hide_to_tray");
+                            let _ = w.hide();
+                        }
                         tauri::WindowEvent::CloseRequested { .. } => {
                             audit!(info, "app.exit", reason = "window-close");
                             audit::flush();
@@ -2892,6 +3040,12 @@ fn main() {
                         _ => {}
                     }
                 });
+            }
+            if let Err(e) = build_tray(&handle) {
+                // No tray: window close keeps exiting, never
+                // hides into nowhere.
+                audit!(error, "tray.unavailable", error = e);
+                eprintln!("lobby: tray unavailable: {e}");
             }
             spawn_telemetry(handle.clone());
             spawn_quota(handle.clone());
@@ -2922,4 +3076,15 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running Lobby");
+}
+
+#[cfg(test)]
+mod tray_tests {
+    use super::{close_action, CloseAction};
+
+    #[test]
+    fn close_hides_to_tray_only_when_tray_exists() {
+        assert_eq!(close_action(true), CloseAction::HideToTray);
+        assert_eq!(close_action(false), CloseAction::Exit);
+    }
 }

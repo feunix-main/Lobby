@@ -1,12 +1,12 @@
 [package]
 name = "lobby"
-version = "0.2.6"
+version = "0.2.7"
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
 lobby-core = { path = "../crates/lobby-core" }
-tauri = { version = "2", features = ["unstable"] }
+tauri = { version = "2", features = ["unstable", "tray-icon"] }
 tauri-plugin-single-instance = "2"
 tauri-plugin-updater = "2"
 serde = { version = "1", features = ["derive"] }
@@ -23,6 +23,7 @@ windows = { version = "0.62", features = [
   "Win32_Storage_FileSystem",
   "Win32_System_Diagnostics_ToolHelp",
   "Win32_System_JobObjects",
+  "Win32_System_Registry",
   "Win32_System_ProcessStatus",
   "Win32_System_Threading",
   "Win32_UI_Shell",
