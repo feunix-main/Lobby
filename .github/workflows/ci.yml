@@ -260,8 +260,8 @@ jobs:
           pnpm run build
       - name: clippy (all targets)
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: quota and audit unit tests
-        run: "cargo test -p lobby -- quota:: audit::"
+      - name: quota, audit, and persist unit tests
+        run: "cargo test -p lobby -- quota:: audit:: persist_tests::"
       - name: build NSIS (WebView2 downloadBootstrapper)
         shell: pwsh
         working-directory: src-tauri
