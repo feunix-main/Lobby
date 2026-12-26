@@ -356,11 +356,111 @@ fn roster_file_snapshot(state: &HostState) -> RosterFile {
     }
 }
 
+/// Numeric suffix of a Character id (`c-14` -> 14), if it has one.
+fn id_number(id: &str) -> Option<u64> {
+    id.strip_prefix("c-").and_then(|n| n.parse().ok())
+}
+
+/// Highest Character id number among `ids`; the floor next_id
+/// must never drop below, or a new Character reuses an id and
+/// inherits that id's on-disk profile (session leak).
+fn id_floor<'a>(ids: impl Iterator<Item = &'a str>) -> u64 {
+    ids.filter_map(id_number).max().unwrap_or(0)
+}
+
+/// Allocate the next Character id, skipping any id `blocked`
+/// rejects (owed profile deletion, or a profile directory still
+/// on disk). Reusing such an id would inherit the old session
+/// profile, or have the pending delete remove the new one.
+fn alloc_character_id(next_id: &mut u64, blocked: impl Fn(&str) -> bool) -> String {
+    loop {
+        *next_id += 1;
+        let id = format!("c-{}", *next_id);
+        if !blocked(&id) {
+            return id;
+        }
+    }
+}
+
+/// Parse roster.json text in either on-disk shape, or `None`
+/// when it is neither. The shape is decided by the JSON itself,
+/// not by emptiness: an object with no Characters but owed
+/// profile deletions is valid and must keep them. next_id is
+/// healed up to the highest id actually present, so a stale or
+/// reset counter can never hand out a reused id.
+fn parse_roster(text: &str) -> Option<RosterFile> {
+    let mut file = if text.trim_start().starts_with('[') {
+        // Pre-Gate-A bare array: next_id recovered from max id
+        // once, then persisted monotonic from the first write.
+        RosterFile {
+            next_id: 0,
+            characters: serde_json::from_str(text).ok()?,
+            pending_deletes: Vec::new(),
+        }
+    } else {
+        serde_json::from_str(text).ok()?
+    };
+    file.next_id = file
+        .next_id
+        .max(id_floor(file.characters.iter().map(|c| c.id.as_str())))
+        .max(id_floor(file.pending_deletes.iter().map(String::as_str)));
+    Some(file)
+}
+
+/// Guard every persist: a file that exists but cannot be read
+/// back as valid is never overwritten. Its bytes are renamed
+/// aside (`roster.json.corrupt-<ms>`, never replacing an earlier
+/// quarantine) so the original stays recoverable and the fresh
+/// state may then be written; if the rename itself fails, the
+/// write is refused rather than destroying the only copy.
+/// Without this, one unreadable roster/pools file at startup
+/// was silently reset to empty and the startup persist (or the
+/// next pool import) overwrote the original for good.
+fn preserve_unreadable(
+    path: &std::path::Path,
+    label: &str,
+    is_valid: impl Fn(&str) -> bool,
+) -> Result<(), String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => String::new(),
+    };
+    if !text.is_empty() && is_valid(&text) {
+        return Ok(());
+    }
+    if text.is_empty() && !path.exists() {
+        return Ok(());
+    }
+    let stamp = now_ms();
+    let mut aside = path.with_extension(format!("json.corrupt-{stamp}"));
+    let mut n = 0;
+    while aside.exists() {
+        n += 1;
+        aside = path.with_extension(format!("json.corrupt-{stamp}-{n}"));
+    }
+    std::fs::rename(path, &aside).map_err(|e| {
+        format!("refusing to overwrite unreadable {label} file (quarantine failed: {e})")
+    })?;
+    audit!(
+        error,
+        "persist.quarantine",
+        file = label,
+        aside = aside
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    );
+    Ok(())
+}
+
 fn persist_file(app: &tauri::AppHandle, file: &RosterFile) -> Result<(), String> {
     let result = (|| {
         let json = serde_json::to_string(file).map_err(|e| e.to_string())?;
         let bytes = json.len();
-        atomic_write(&roster_file(app)?, json.as_bytes())?;
+        let path = roster_file(app)?;
+        preserve_unreadable(&path, "roster", |text| parse_roster(text).is_some())?;
+        atomic_write(&path, json.as_bytes())?;
         Ok::<usize, String>(bytes)
     })();
     match &result {
@@ -376,41 +476,29 @@ fn persist_file(app: &tauri::AppHandle, file: &RosterFile) -> Result<(), String>
 }
 
 fn load_roster(app: &tauri::AppHandle) -> RosterFile {
-    let path = roster_file(app).ok();
-    let Some(text) = path
-        .as_ref()
-        .and_then(|path| std::fs::read_to_string(path).ok())
-    else {
-        if path.as_ref().is_some_and(|path| path.exists()) {
-            audit!(warn, "persist.load_error", file = "roster", category = "read");
-        }
+    let Ok(path) = roster_file(app) else {
         return RosterFile::default();
     };
-    if let Ok(file) = serde_json::from_str::<RosterFile>(&text) {
-        if !file.characters.is_empty() || file.next_id > 0 {
-            return file;
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // First run: honestly empty, nothing to preserve.
+            return RosterFile::default();
         }
-    }
-    // Pre-Gate-A bare array: next_id recovered from max id once,
-    // then persisted monotonic from the first write onward.
-    let characters = match serde_json::from_str::<Vec<Character>>(&text) {
-        Ok(characters) => characters,
         Err(_) => {
-            // A roster file exists but parses as neither shape:
-            // start empty rather than guess, and say so in the log.
-            audit!(error, "persist.load_error", file = "roster", category = "parse");
-            Vec::new()
+            // Exists but unreadable: start empty in memory; the
+            // file itself is quarantined, never overwritten, by
+            // the first persist (preserve_unreadable).
+            audit!(warn, "persist.load_error", file = "roster", category = "read");
+            return RosterFile::default();
         }
     };
-    let next_id = characters
-        .iter()
-        .filter_map(|c| c.id.strip_prefix("c-").and_then(|n| n.parse::<u64>().ok()))
-        .max()
-        .unwrap_or(0);
-    RosterFile {
-        next_id,
-        characters,
-        pending_deletes: Vec::new(),
+    match parse_roster(&text) {
+        Some(file) => file,
+        None => {
+            audit!(error, "persist.load_error", file = "roster", category = "parse");
+            RosterFile::default()
+        }
     }
 }
 
@@ -512,12 +600,29 @@ fn unprotect(bytes: &[u8]) -> Result<Vec<u8>, String> {
     Ok(bytes.to_vec())
 }
 
+/// Parse pools.json text: sealed form, or plain array (CI
+/// seeding). `None` when it is neither or the sealed payload
+/// does not unseal/parse; a sealed-looking file never falls
+/// through to the plain path.
+fn parse_pools(text: &str) -> Option<Vec<Pool>> {
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(text) {
+        if let Some(hex) = v.get("sealed_hex").and_then(|h| h.as_str()) {
+            let bytes = hex_decode(hex)?;
+            let plain = unprotect(&bytes).ok()?;
+            return serde_json::from_slice(&plain).ok();
+        }
+    }
+    serde_json::from_str(text).ok()
+}
+
 fn persist_pools_snapshot(app: &tauri::AppHandle, pools: &[Pool]) -> Result<(), String> {
     let result = (|| {
         let json = serde_json::to_string(pools).map_err(|e| e.to_string())?;
         let sealed = protect(json.as_bytes())?;
         let body = serde_json::json!({ "sealed_hex": hex_encode(&sealed) });
-        atomic_write(&pools_file(app)?, body.to_string().as_bytes())
+        let path = pools_file(app)?;
+        preserve_unreadable(&path, "pools", |text| parse_pools(text).is_some())?;
+        atomic_write(&path, body.to_string().as_bytes())
     })();
     match &result {
         // Pool names and counts only; key material is sealed and
@@ -537,24 +642,24 @@ fn load_pools(app: &tauri::AppHandle) -> Vec<Pool> {
     let Ok(path) = pools_file(app) else {
         return Vec::new();
     };
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    // Sealed form first; plain array accepted for CI seeding.
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
-        if let Some(hex) = v.get("sealed_hex").and_then(|h| h.as_str()) {
-            if let Some(bytes) = hex_decode(hex) {
-                if let Ok(plain) = unprotect(&bytes) {
-                    if let Ok(pools) = serde_json::from_slice::<Vec<Pool>>(&plain) {
-                        return pools;
-                    }
-                }
-            }
-            audit!(error, "persist.load_error", file = "pools", category = "unseal");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(_) => {
+            // Exists but unreadable: empty in memory; the first
+            // pools persist quarantines it instead of overwriting
+            // the sealed original with only the new pool.
+            audit!(warn, "persist.load_error", file = "pools", category = "read");
             return Vec::new();
         }
+    };
+    match parse_pools(&text) {
+        Some(pools) => pools,
+        None => {
+            audit!(error, "persist.load_error", file = "pools", category = "unseal");
+            Vec::new()
+        }
     }
-    serde_json::from_str::<Vec<Pool>>(&text).unwrap_or_default()
 }
 
 fn pool_dtos(state: &HostState) -> Vec<PoolDto> {
@@ -831,8 +936,15 @@ async fn add_character_inner(
     // (Gate B item 6).
     let (id, created_name, port, token, client, plan, snapshot, early_dto) = {
         let mut state = lock(&host)?;
-        state.next_id += 1;
-        let id = format!("c-{}", state.next_id);
+        // Never reuse an id whose profile is still on disk or
+        // owed deletion, even if next_id was reset by an
+        // unreadable roster: the new Character must not inherit
+        // the old session.
+        let pending = state.pending_deletes.clone();
+        let id = alloc_character_id(&mut state.next_id, |candidate| {
+            pending.iter().any(|p| p == candidate)
+                || data_directory(&app, candidate).is_ok_and(|dir| dir.exists())
+        });
         let trimmed = name.trim();
         let name = if trimmed.is_empty() {
             "New character".to_string()
@@ -2899,8 +3011,24 @@ fn main() {
             }
             let mut characters = roster_file_data.characters;
             let mut roster = Roster::new();
-            // Persisted monotonic next_id: never reuse a removed id.
-            let next_id = roster_file_data.next_id;
+            // Persisted monotonic next_id: never reuse a removed
+            // id. Floored by the profile directories actually on
+            // disk too, so even a reset/unreadable roster cannot
+            // hand c-1 to a new Character over the old profile.
+            let profile_floor = handle
+                .path()
+                .app_data_dir()
+                .ok()
+                .and_then(|dir| std::fs::read_dir(dir.join("accounts")).ok())
+                .map(|entries| {
+                    let names: Vec<String> = entries
+                        .flatten()
+                        .map(|e| e.file_name().to_string_lossy().into_owned())
+                        .collect();
+                    id_floor(names.iter().map(String::as_str))
+                })
+                .unwrap_or(0);
+            let next_id = roster_file_data.next_id.max(profile_floor);
             for c in &characters {
                 let _ = roster.add(&c.id);
             }
@@ -3085,6 +3213,108 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running Lobby");
+}
+
+#[cfg(test)]
+mod persist_tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "lobby-persist-test-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn parse_roster_keeps_pending_deletes_and_heals_next_id() {
+        // Empty roster, owed deletion, reset counter: the old
+        // emptiness check dropped this to a parse error, losing
+        // the pending delete and reusing c-1.
+        let file = parse_roster(r#"{"next_id":0,"characters":[],"pending_deletes":["c-3"]}"#)
+            .expect("valid object form");
+        assert_eq!(file.pending_deletes, ["c-3"]);
+        assert_eq!(file.next_id, 3);
+        // Counter below the highest live id heals upward.
+        let file = parse_roster(
+            r#"{"next_id":1,"characters":[{"id":"c-7","name":"A","port":23100}]}"#,
+        )
+        .expect("valid object form");
+        assert_eq!(file.next_id, 7);
+        // Bare pre-Gate-A array recovers next_id from max id.
+        let file = parse_roster(r#"[{"id":"c-2","name":"A","port":23100}]"#)
+            .expect("valid bare array");
+        assert_eq!(file.next_id, 2);
+        assert_eq!(file.characters.len(), 1);
+    }
+
+    #[test]
+    fn parse_roster_and_pools_reject_corrupt_text() {
+        assert!(parse_roster("").is_none());
+        assert!(parse_roster("{not json").is_none());
+        assert!(parse_roster(r#"{"characters":"nope"}"#).is_none());
+        assert!(parse_pools("").is_none());
+        assert!(parse_pools("{not json").is_none());
+        // Sealed-looking but unsealable: corrupt, never plain.
+        assert!(parse_pools(r#"{"sealed_hex":"zz"}"#).is_none());
+        assert!(parse_pools(r#"{"sealed_hex":"00ff"}"#).is_none());
+        // Plain array (CI seeding) and empty pools stay valid.
+        assert_eq!(parse_pools("[]").map(|p| p.len()), Some(0));
+        let pools = parse_pools(r#"[{"id":"p-1","name":"P","route":{"kind":"direct"}}]"#)
+            .expect("plain pools");
+        assert_eq!(pools.len(), 1);
+    }
+
+    #[test]
+    fn preserve_unreadable_quarantines_corrupt_and_spares_valid() {
+        let dir = temp_dir("quarantine");
+        let path = dir.join("roster.json");
+        // Missing file: nothing to preserve.
+        preserve_unreadable(&path, "roster", |t| parse_roster(t).is_some()).unwrap();
+        // Valid file: untouched, no quarantine created.
+        std::fs::write(&path, r#"{"next_id":1,"characters":[]}"#).unwrap();
+        preserve_unreadable(&path, "roster", |t| parse_roster(t).is_some()).unwrap();
+        assert!(path.exists());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        // Corrupt file: renamed aside with bytes intact, so the
+        // startup persist that follows cannot destroy it.
+        std::fs::write(&path, "{corrupt original").unwrap();
+        preserve_unreadable(&path, "roster", |t| parse_roster(t).is_some()).unwrap();
+        assert!(!path.exists());
+        let aside: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        assert_eq!(aside.len(), 1);
+        assert!(aside[0]
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("roster.json.corrupt-"));
+        assert_eq!(std::fs::read_to_string(&aside[0]).unwrap(), "{corrupt original");
+        // A second corruption never replaces the first quarantine.
+        std::fs::write(&path, "{second corrupt").unwrap();
+        preserve_unreadable(&path, "roster", |t| parse_roster(t).is_some()).unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        assert_eq!(std::fs::read_to_string(&aside[0]).unwrap(), "{corrupt original");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn alloc_character_id_skips_blocked_ids() {
+        // Reset counter over surviving c-1/c-2 profiles: the new
+        // Character gets c-3, never an inherited session.
+        let mut next_id = 0;
+        let id = alloc_character_id(&mut next_id, |c| c == "c-1" || c == "c-2");
+        assert_eq!(id, "c-3");
+        assert_eq!(next_id, 3);
+        assert_eq!(id_floor(["c-1", "c-14", "junk", "p-9"].into_iter()), 14);
+        assert_eq!(id_floor([].into_iter()), 0);
+    }
 }
 
 #[cfg(test)]
